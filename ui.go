@@ -120,10 +120,11 @@ func guardAPI(cop *http.CrossOriginProtection, next http.HandlerFunc) http.Handl
 	return func(w http.ResponseWriter, r *http.Request) {
 		// CrossOriginProtection only checks unsafe methods, but captured requests must not be
 		// readable from another origin either, so reads are checked as if they were writes.
-		// Top-level navigations cannot hand the response to another site and stay allowed.
+		// Top-level navigations cannot hand the response to another site and stay allowed; frame
+		// loads also navigate but would still make the server build the list or open a stream.
 		check := r
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			if r.Header.Get("Sec-Fetch-Mode") == "navigate" {
+			if dest := r.Header.Get("Sec-Fetch-Dest"); r.Header.Get("Sec-Fetch-Mode") == "navigate" && (dest == "" || dest == "document") {
 				next(w, r)
 				return
 			}
@@ -191,12 +192,6 @@ func (t *Torrap) apiGet(w http.ResponseWriter, r *http.Request) {
 	req, ok := t.store.get(r.PathValue("id"))
 	if !ok {
 		apiJSON(w, r, http.StatusNotFound, map[string]string{"error": "request not found"})
-		return
-	}
-	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
 		return
 	}
 	apiJSON(w, r, http.StatusOK, req)

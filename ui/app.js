@@ -150,10 +150,17 @@ function rawOf(r) {
   if (r.body) out += r.body; else if (r.body_base64) out += `[binary ${r.body_size} bytes]`;
   return out;
 }
+// shownJSON is the JSON body as the Body tab shows it: raw text when Raw is on, else pretty-printed.
+function shownJSON(r) {
+  const hasRaw = r.body != null && r.body !== '';
+  if (state.rawBody && hasRaw) return r.body;
+  return hasRaw ? formatJSON(r.body) : JSON.stringify(r.json, null, 2);
+}
+// bodyTextOf is what "Copy body" copies for r.
 function bodyTextOf(r) {
   if (!r) return '';
+  if ('json' in r) return shownJSON(r);
   if (r.body != null && r.body !== '') return r.body;
-  if ('json' in r) return JSON.stringify(r.json, null, 2);
   if (r.body_base64) return r.body_base64;
   return '';
 }
@@ -382,10 +389,7 @@ function bodyPanel(r) {
       table(f.files.map((x) => [x.field, x.filename, fmtBytes(x.size), x.content_type || '']), ['Field', 'Filename', 'Size', 'Type'], 'files'));
   }
   if ('json' in r) {
-    const hasRaw = r.body != null && r.body !== '';
-    const shown = state.rawBody && hasRaw
-      ? r.body
-      : (hasRaw ? formatJSON(r.body) : JSON.stringify(r.json, null, 2));
+    const shown = shownJSON(r);
     els.push(
       h('div', { class: 'tbar' },
         h('button', {
