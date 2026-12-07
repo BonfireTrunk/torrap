@@ -24,6 +24,11 @@ const (
 )
 
 // Options configures a [Torrap]. The zero value is ready to use.
+//
+// Security: Torrap has no authentication, rate limiting or credential
+// redaction of its own, as it is a local or embedded debugging tool. Callers
+// exposing it on a shared network must wrap the [http.Handler] in auth, TLS and
+// rate-limiting middleware.
 type Options struct {
 	// UIPrefix is the path under which the UI and API are served.
 	// Default "/_torrap". It may have several segments ("/debug/echo") made
@@ -54,7 +59,7 @@ type Torrap struct {
 	store *store
 	hub   *hub
 
-	mux *http.ServeMux
+	uiHandler http.Handler
 }
 
 // New returns a ready-to-use Torrap. It panics if opts.UIPrefix is invalid
@@ -83,7 +88,7 @@ func New(opts Options) *Torrap {
 	}
 	t.store = newStore(n)
 	if t.ui {
-		t.mux = t.newUIMux()
+		t.uiHandler = t.newUIMux()
 	}
 	return t
 }
@@ -110,9 +115,27 @@ func normalizePrefix(p string) (string, error) {
 // ServeHTTP implements [http.Handler].
 func (t *Torrap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if t.ui {
+		// Require both raw and cleaned paths to stay under t.prefix so
+		// dot-segment paths cannot trigger ServeMux redirects out of the
+		// mount point or reach the UI API from outside the prefix.
 		if p := r.URL.Path; p == t.prefix || strings.HasPrefix(p, t.prefix+"/") {
-			t.mux.ServeHTTP(w, r)
-			return
+			if clean := path.Clean(p); clean == t.prefix || strings.HasPrefix(clean, t.prefix+"/") {
+				// Canonicalize redundant slashes or dot segments in-place so
+				// ServeMux does not emit an absolute 307 that drops an outer
+				// http.StripPrefix mount.
+				if p != clean && !(clean == t.prefix && p == t.prefix+"/") {
+					r2 := r.Clone(r.Context())
+					canon := clean
+					if strings.HasSuffix(p, "/") && canon != "/" {
+						canon += "/"
+					}
+					r2.URL.Path = canon
+					r2.URL.RawPath = ""
+					r = r2
+				}
+				t.uiHandler.ServeHTTP(w, r)
+				return
+			}
 		}
 	}
 	t.echo(w, r)
@@ -133,8 +156,11 @@ func (t *Torrap) Requests() []Request {
 	return list
 }
 
+func (t *Torrap) clearWithSeq() uint64 {
+	return t.store.clear(t.hub)
+}
+
 // Clear discards all captured requests.
 func (t *Torrap) Clear() {
-	t.store.clear()
-	t.hub.publish(event{name: "clear"})
+	t.clearWithSeq()
 }

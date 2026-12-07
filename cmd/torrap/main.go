@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,6 +25,16 @@ import (
 
 // version is overridden at build time: -ldflags "-X main.version=1.2.3".
 var version = "dev"
+
+func buildVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return "dev"
+}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -122,8 +133,11 @@ func run(args []string) error {
 		}
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
 	if *showVer {
-		fmt.Println("torrap", version)
+		fmt.Println("torrap", buildVersion())
 		return nil
 	}
 	size, err := parseSize(*maxBody)
@@ -166,20 +180,22 @@ func run(args []string) error {
 	srv := &http.Server{
 		// Request contexts end when a signal arrives, so long-lived SSE
 		// streams and delayed echoes finish promptly during shutdown.
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-		Handler:           t,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		// No WriteTimeout: SSE streams are long-lived and _delay may take up
-		// to 30s. The stream handler sets its own per-write deadlines.
+		BaseContext:                  func(net.Listener) context.Context { return ctx },
+		Handler:                      t,
+		DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout:            10 * time.Second,
+		ReadTimeout:                  60 * time.Second,
+		// Echo responses and apiStream set their own write deadlines, so a
+		// slow body plus _delay or a long-lived stream is not cut off.
+		WriteTimeout:   60 * time.Second,
+		IdleTimeout:    120 * time.Second,
 		MaxHeaderBytes: 1 << 20,
 	}
 
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 
-	fmt.Fprintf(os.Stderr, "torrap %s listening on %s\n", version, ln.Addr())
+	fmt.Fprintf(os.Stderr, "torrap %s listening on %s\n", buildVersion(), ln.Addr())
 	if !*noUI {
 		fmt.Fprintf(os.Stderr, "  UI:   http://%s%s/\n", displayAddr(ln.Addr()), t.UIPrefix())
 	}
@@ -187,6 +203,9 @@ func run(args []string) error {
 
 	select {
 	case err := <-errc:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
 		return err
 	case <-ctx.Done():
 	}

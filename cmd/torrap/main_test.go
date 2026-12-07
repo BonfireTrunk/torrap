@@ -2,7 +2,9 @@
 
 package main
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestParseSize(t *testing.T) {
 	tests := []struct {
@@ -61,5 +63,48 @@ func TestRunRejectsInvalidEnv(t *testing.T) {
 	t.Setenv("TORRAP_NO_UI", "yes")
 	if err := run([]string{"-version"}); err == nil {
 		t.Fatal("run accepted TORRAP_NO_UI=yes; want an error")
+	}
+}
+
+type stubAddr string
+
+func (a stubAddr) Network() string { return "tcp" }
+func (a stubAddr) String() string  { return string(a) }
+
+func TestDisplayAddr(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"127.0.0.1:8080", "127.0.0.1:8080"},
+		{"0.0.0.0:8080", "localhost:8080"},
+		{"[::]:8080", "localhost:8080"},
+		{"not-an-addr", "not-an-addr"},
+	}
+	for _, tt := range tests {
+		if got := displayAddr(stubAddr(tt.in)); got != tt.want {
+			t.Errorf("displayAddr(%q)=%q want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestBuildVersion(t *testing.T) {
+	orig := version
+	t.Cleanup(func() { version = orig })
+
+	version = "dev"
+	if got := buildVersion(); got != "dev" {
+		t.Errorf("default buildVersion()=%q want %q", got, "dev")
+	}
+
+	version = "1.2.3"
+	if got := buildVersion(); got != "1.2.3" {
+		t.Errorf("override buildVersion()=%q want %q", got, "1.2.3")
+	}
+}
+
+func TestRunRejectsUnexpectedArgs(t *testing.T) {
+	if err := run([]string{"serve", "-no-ui"}); err == nil {
+		t.Fatal("run accepted unexpected positional argument; want an error")
 	}
 }

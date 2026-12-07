@@ -32,4 +32,3 @@ COPY --from=binary /out/torrap /torrap
 EXPOSE 8080
 USER 65532:65532
 ENTRYPOINT ["/torrap"]
-CMD ["-addr", ":8080"]

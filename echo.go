@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -16,9 +17,13 @@ import (
 // MaxDelay is the largest delay a client may request.
 const MaxDelay = 30 * time.Second
 
-// knob returns the control value from the query (preferred) or header.
-func knob(r *http.Request, query, header string) string {
-	if q := r.URL.Query(); q.Has(query) {
+// echoWriteTimeout bounds writing an echo response, counted from when the body has been read and
+// any delay has passed.
+const echoWriteTimeout = 30 * time.Second
+
+// knob returns the control value from the parsed query (preferred) or header.
+func knob(r *http.Request, q url.Values, query, header string) string {
+	if q.Has(query) {
 		return q.Get(query)
 	}
 	return r.Header.Get(header)
@@ -30,9 +35,10 @@ type controls struct {
 	raw    bool
 }
 
-func parseControls(r *http.Request) (c controls, err error) {
+func parseControls(r *http.Request, q map[string][]string) (c controls, err error) {
+	qv := url.Values(q)
 	c.status = http.StatusOK
-	if v := knob(r, "_status", "X-Torrap-Status"); v != "" {
+	if v := knob(r, qv, "_status", "X-Torrap-Status"); v != "" {
 		n, e := strconv.Atoi(v)
 		if e != nil || n < 100 || n > 599 || n == http.StatusSwitchingProtocols {
 			// 101 would tell the client the connection was upgraded when
@@ -41,14 +47,14 @@ func parseControls(r *http.Request) (c controls, err error) {
 		}
 		c.status = n
 	}
-	if v := knob(r, "_delay", "X-Torrap-Delay"); v != "" {
+	if v := knob(r, qv, "_delay", "X-Torrap-Delay"); v != "" {
 		d, e := time.ParseDuration(v)
 		if e != nil || d < 0 {
 			return c, fmt.Errorf("invalid delay %q: want a non-negative Go duration such as 250ms or 2s", v)
 		}
 		c.delay = min(d, MaxDelay)
 	}
-	if v := knob(r, "_raw", "X-Torrap-Raw"); v != "" {
+	if v := knob(r, qv, "_raw", "X-Torrap-Raw"); v != "" {
 		b, e := strconv.ParseBool(v)
 		if e != nil {
 			return c, fmt.Errorf("invalid raw flag %q: want 1, 0, true or false", v)
@@ -97,8 +103,7 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	w := &statusWriter{ResponseWriter: rw}
 	req, body := capture(r, t.max)
-	t.store.add(req)
-	t.hub.publish(event{name: "request", req: req})
+	t.store.add(req, t.hub)
 	defer func() {
 		t.log.LogAttrs(r.Context(), slog.LevelInfo, "request",
 			slog.String("method", r.Method),
@@ -116,7 +121,14 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 
-	c, err := parseControls(r)
+	// A server WriteTimeout counts from the end of the request headers, so a slow body (plus
+	// _delay) could use it up before the response starts. The response gets its own budget.
+	// Writers without deadline support (some embedding setups) ignore it.
+	rc := http.NewResponseController(rw)
+	armWrite := func() { _ = rc.SetWriteDeadline(time.Now().Add(echoWriteTimeout)) }
+	armWrite()
+
+	c, err := parseControls(r, req.Query)
 	if err != nil {
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -130,6 +142,7 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	armWrite() // the budget restarts after the delay
 
 	if c.status < 200 {
 		// Informational; the final response follows. HTTP/1.0 clients do
@@ -155,11 +168,60 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, c.status, req)
 }
 
+// safeToIndentJSON reports whether pretty-printing raw with two-space
+// indentation stays bounded in depth and output size, preventing quadratic
+// expansion on deeply nested JSON payloads.
+func safeToIndentJSON(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	limit := max(4<<20, 4*len(raw))
+	var depth, proj int
+	var inStr, esc bool
+	for _, c := range raw {
+		proj++
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+		} else {
+			switch c {
+			case '"':
+				inStr = true
+			case '{', '[':
+				depth++
+				proj += 1 + 2*depth
+			case '}', ']':
+				if depth > 0 {
+					depth--
+				}
+				proj += 1 + 2*depth
+			case ',':
+				proj += 1 + 2*depth
+			}
+		}
+		if depth > 64 || proj > limit {
+			return false
+		}
+	}
+	return true
+}
+
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false) // keep & < > readable in URLs and bodies
-	enc.SetIndent("", "  ")
+	indent := true
+	if req, ok := v.(*Request); ok {
+		indent = safeToIndentJSON(req.JSON)
+	}
+	if indent {
+		enc.SetIndent("", "  ")
+	}
 	if err := enc.Encode(v); err != nil {
 		http.Error(w, "encoding error", http.StatusInternalServerError)
 		return
@@ -170,9 +232,11 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
 }
 
 func writeBody(w http.ResponseWriter, r *http.Request, status int, b []byte) {
-	bodyAllowed := status != http.StatusNoContent && status != http.StatusNotModified
+	bodyAllowed := status != http.StatusNoContent && status != http.StatusNotModified && status != http.StatusResetContent
 	if bodyAllowed {
 		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	} else if status == http.StatusResetContent {
+		w.Header().Set("Content-Length", "0")
 	}
 	w.WriteHeader(status)
 	if bodyAllowed && r.Method != http.MethodHead {
