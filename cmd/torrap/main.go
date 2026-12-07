@@ -39,9 +39,31 @@ func envOr(key, def string) string {
 	return def
 }
 
-func envBool(key string) bool {
-	b, _ := strconv.ParseBool(os.Getenv(key))
-	return b
+// envBool reads a boolean variable; unset or empty means false. An unparsable value is an
+// error rather than false, so a typo such as TORRAP_NO_UI=yes cannot leave the UI exposed.
+func envBool(key string) (bool, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("%s: invalid boolean %q (want true or false)", key, v)
+	}
+	return b, nil
+}
+
+// envInt reads an integer variable; unset or empty means def.
+func envInt(key string, def int) (int, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s: invalid integer %q", key, v)
+	}
+	return n, nil
 }
 
 // parseSize parses a byte count with an optional suffix: B, KB/KiB, MB/MiB, GB/GiB
@@ -71,14 +93,26 @@ func parseSize(s string) (int64, error) {
 }
 
 func run(args []string) error {
+	envHistory, err := envInt("TORRAP_HISTORY", torrap.DefaultHistory)
+	if err != nil {
+		return err
+	}
+	envNoUI, err := envBool("TORRAP_NO_UI")
+	if err != nil {
+		return err
+	}
+	envQuiet, err := envBool("TORRAP_QUIET")
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("torrap", flag.ContinueOnError)
 	var (
 		addr      = fs.String("addr", envOr("TORRAP_ADDR", ":8080"), "listen address [TORRAP_ADDR]")
 		maxBody   = fs.String("max-body", envOr("TORRAP_MAX_BODY", "1MiB"), "max captured body size, e.g. 512KiB, 1MiB [TORRAP_MAX_BODY]")
-		history   = fs.Int("history", atoiOr(os.Getenv("TORRAP_HISTORY"), torrap.DefaultHistory), "requests kept in memory; negative disables [TORRAP_HISTORY]")
+		history   = fs.Int("history", envHistory, "requests kept in memory; negative disables [TORRAP_HISTORY]")
 		uiPrefix  = fs.String("ui-prefix", envOr("TORRAP_UI_PREFIX", torrap.DefaultUIPrefix), "URL prefix for the UI and API [TORRAP_UI_PREFIX]")
-		noUI      = fs.Bool("no-ui", envBool("TORRAP_NO_UI"), "disable the web UI and API [TORRAP_NO_UI]")
-		quiet     = fs.Bool("quiet", envBool("TORRAP_QUIET"), "do not log requests [TORRAP_QUIET]")
+		noUI      = fs.Bool("no-ui", envNoUI, "disable the web UI and API [TORRAP_NO_UI]")
+		quiet     = fs.Bool("quiet", envQuiet, "do not log requests [TORRAP_QUIET]")
 		logFormat = fs.String("log-format", envOr("TORRAP_LOG_FORMAT", "text"), "log format: text or json [TORRAP_LOG_FORMAT]")
 		showVer   = fs.Bool("version", false, "print version and exit")
 	)
@@ -138,7 +172,7 @@ func run(args []string) error {
 		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// No WriteTimeout: SSE streams are long-lived and _delay may take up
-		// to 30s. The stream handler also clears per-connection deadlines.
+		// to 30s. The stream handler sets its own per-write deadlines.
 		MaxHeaderBytes: 1 << 20,
 	}
 
@@ -174,13 +208,6 @@ func newTorrap(o torrap.Options) (t *torrap.Torrap, err error) {
 		}
 	}()
 	return torrap.New(o), nil
-}
-
-func atoiOr(s string, def int) int {
-	if n, err := strconv.Atoi(s); err == nil {
-		return n
-	}
-	return def
 }
 
 // displayAddr turns a listener address into something clickable.

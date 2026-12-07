@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -166,6 +167,48 @@ func TestTruncation(t *testing.T) {
 	_, b = do(t, "POST", srv.URL+"/rune", strings.NewReader("123456789é"), nil)
 	if r := decode(t, b); !r.BodyTruncated || r.Body != "123456789" || r.BodyBase64 != "" {
 		t.Errorf("rune cut: %+v", r)
+	}
+}
+
+func TestIncompleteBody(t *testing.T) {
+	body := io.MultiReader(strings.NewReader(`{"a":1`), iotest.ErrReader(io.ErrUnexpectedEOF))
+	r := httptest.NewRequest("POST", "/cut", body)
+	r.Header.Set("Content-Type", "application/json")
+	req, got := capture(r, 1<<20)
+	if !req.BodyIncomplete || req.BodyTruncated || string(got) != `{"a":1` || req.Body != `{"a":1` || req.JSON != nil {
+		t.Errorf("%+v", req)
+	}
+	req, _ = capture(httptest.NewRequest("POST", "/ok", strings.NewReader("x")), 1<<20)
+	if req.BodyIncomplete {
+		t.Errorf("complete body flagged incomplete: %+v", req)
+	}
+}
+
+func TestLogOmitsQuery(t *testing.T) {
+	var buf bytes.Buffer
+	_, srv := newTest(t, Options{Logger: slog.New(slog.NewTextHandler(&buf, nil))})
+	do(t, "GET", srv.URL+"/hook?token=s3cret", nil, nil)
+	srv.Close() // waits for the handler, whose deferred log line may run after the client has the body
+	if out := buf.String(); strings.Contains(out, "s3cret") || !strings.Contains(out, "path=/hook") {
+		t.Errorf("log line: %s", out)
+	}
+}
+
+func TestLogTarget(t *testing.T) {
+	tests := []struct{ uri, want string }{
+		{"/hook?token=s3cret", "/hook"}, {"*", "*"}, {"http://example.com/a?b=1", "http://example.com/a"}, {"/a%20b", "/a%20b"},
+	}
+	for _, tt := range tests {
+		r := httptest.NewRequest("OPTIONS", "/", nil)
+		r.RequestURI = tt.uri
+		if got := logTarget(r); got != tt.want {
+			t.Errorf("logTarget(%q)=%q want %q", tt.uri, got, tt.want)
+		}
+	}
+	r := httptest.NewRequest("GET", "/x?q=1", nil)
+	r.RequestURI = ""
+	if got := logTarget(r); got != "/x" {
+		t.Errorf("no RequestURI: got %q want /x", got)
 	}
 }
 

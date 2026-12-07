@@ -92,7 +92,7 @@ function rowEl(r, fresh) {
     h('span', { class: 'r-path', title: full(r) }, full(r)),
     h('span', { class: 'r-time', 'data-t': r.time }, ago(r.time)),
     h('span', { class: 'r-meta' }, h('span', {}, r.client_ip), h('span', {}, r.body_size ? fmtBytes(r.body_size) : 'no body'),
-      r.tls ? h('span', {}, 'TLS') : null, r.body_truncated ? h('span', {}, 'truncated') : null));
+      r.tls ? h('span', {}, 'TLS') : null, r.body_truncated ? h('span', {}, 'truncated') : null, r.body_incomplete ? h('span', {}, 'incomplete') : null));
   return li;
 }
 function renderList() {
@@ -184,6 +184,8 @@ function hexdump(bytes) {
 function bodyPanel(r) {
   const els = [];
   if (r.body_truncated) els.push(h('div', { class: 'note' }, `Body truncated at ${fmtBytes(r.body_size)}.`));
+  if (r.body_incomplete) els.push(h('div', { class: 'note' }, `Body incomplete: reading it failed after ${fmtBytes(r.body_size)} (client disconnect or read timeout).`));
+  const notes = els.length;
   if (r.form) {
     const f = r.form;
     const rows = Object.entries(f.fields || {}).flatMap(([k, vs]) => vs.map((v) => [k, v]));
@@ -203,7 +205,7 @@ function bodyPanel(r) {
         a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
       } }, 'Download'), ' ', h('button', { class: 'btn', onclick: () => copy(r.body_base64, 'Base64 copied') }, 'Copy base64'));
   }
-  if (!els.length || (els.length === 1 && r.body_truncated)) els.push(h('p', { class: 'r-time' }, 'No body.'));
+  if (els.length === notes) els.push(h('p', { class: 'r-time' }, 'No body.'));
   return els;
 }
 
@@ -233,7 +235,7 @@ function renderPanel() {
       add('Forwarded for', r.forwarded_for); add('Remote addr', r.remote_addr);
       add('Time', `${new Date(r.time).toLocaleString()} (${ago(r.time)})`);
       add('Protocol', r.proto); add('Host', r.host);
-      add('Body size', `${fmtBytes(r.body_size)}${r.body_truncated ? ' (truncated)' : ''}`);
+      add('Body size', `${fmtBytes(r.body_size)}${r.body_truncated ? ' (truncated)' : ''}${r.body_incomplete ? ' (incomplete)' : ''}`);
       add('Content-Length', r.content_length); add('ID', r.id);
       if (r.tls) { add('TLS version', r.tls.version); add('TLS cipher', r.tls.cipher_suite); add('TLS server name', r.tls.server_name); add('ALPN', r.tls.negotiated_protocol); }
       else add('TLS', 'no');
@@ -258,15 +260,25 @@ async function replay() {
   const skip = new Set(['host', 'content-length', 'connection', 'cookie']);
   const headers = new Headers();
   for (const [k, vs] of Object.entries(r.headers || {})) if (!skip.has(k.toLowerCase())) for (const v of vs) { try { headers.append(k, v); } catch { /* forbidden header */ } }
-  const init = { method: r.method, headers };
+  const init = { method: r.method, headers, credentials: 'omit' };
   if (!['GET', 'HEAD'].includes(r.method) && (r.body || r.body_base64)) init.body = r.body_base64 ? bodyBytes(r) : r.body;
   // A leading '.' keeps the target a path under the mount point even for captured paths like '//host/...'
   // or '/http://...'; targets that are not paths (e.g. OPTIONS '*') replay against the mount point itself.
   const f = full(r);
   const target = new URL(f.startsWith('/') ? '.' + f : './', base());
   if (target.origin !== location.origin) { toast('Replay refused: target is not this server'); return; }
+  // The server routes on the decoded path, and URL parsing resolves '..' segments, so a captured
+  // '/x/../_torrap/api/requests' or '/%5Ftorrap/api/requests' would otherwise leave the mount point or
+  // reach the UI API. The check runs on the decoded path, and dot segments left after decoding are refused.
+  const dec = (p) => { try { return decodeURIComponent(p); } catch { return null; } };
+  const path = dec(target.pathname), mount = dec(base().pathname), ui = dec(new URL('./', location.href).pathname);
+  if (path == null || !path.startsWith(mount) || path.startsWith(ui) || path.split('/').some((s) => s === '.' || s === '..')) {
+    toast('Replay refused: path leaves the echo server'); return;
+  }
+  init.redirect = 'manual'; // a redirect would lead to a target this check never saw
   try {
     const res = await fetch(target, init);
+    if (res.type === 'opaqueredirect') { toast('Replayed: stopped at a redirect'); return; }
     toast(`Replayed: ${res.status} ${res.statusText}`);
   } catch (e) { toast(`Replay failed: ${e.message}`); }
 }

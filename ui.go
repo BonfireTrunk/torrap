@@ -20,6 +20,10 @@ var uiFS embed.FS
 
 const heartbeat = 15 * time.Second
 
+// sseWriteTimeout bounds each write on an event stream, so a client that stops reading cannot hold
+// the handler goroutine and connection open indefinitely.
+const sseWriteTimeout = 10 * time.Second
+
 // depthMeta tells the UI how many path segments the prefix has, so it can
 // find the echo server's mount point from its own URL.
 const depthMeta = `<meta name="torrap-depth" content="1">`
@@ -104,8 +108,10 @@ func (t *Torrap) apiGet(w http.ResponseWriter, r *http.Request) {
 
 func (t *Torrap) apiStream(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
-	// SSE connections are long-lived: lift any server WriteTimeout.
-	_ = rc.SetWriteDeadline(time.Time{})
+	// SSE connections are long-lived: each write gets its own deadline in place of any server
+	// WriteTimeout. Writers without deadline support (some embedding setups) ignore it.
+	arm := func() { _ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)) }
+	arm()
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -132,11 +138,13 @@ func (t *Torrap) apiStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-tick.C:
+			arm()
 			_, err = fmt.Fprint(w, ": ping\n\n")
 		case ev, ok := <-events:
 			if !ok {
 				return // fell too far behind: the client reconnects and reloads
 			}
+			arm()
 			if ev.req != nil {
 				var b []byte
 				if b, err = json.Marshal(ev.req); err == nil {

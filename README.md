@@ -36,7 +36,9 @@ releases are also published to `ghcr.io/bonfiretrunk/torrap`.
 
 ## Flags
 
-Every flag has an environment-variable fallback; flags win.
+Every flag has an environment-variable fallback; flags win. An environment value
+that does not parse (for example `TORRAP_NO_UI=yes`) stops startup with an error,
+even when a flag sets the same option.
 
 | Flag            | Env                | Default     | Description |
 |-----------------|--------------------|-------------|-------------|
@@ -45,7 +47,7 @@ Every flag has an environment-variable fallback; flags win.
 | `-history`      | `TORRAP_HISTORY`   | `500`       | Requests kept in memory; negative disables history |
 | `-ui-prefix`    | `TORRAP_UI_PREFIX` | `/_torrap`  | URL prefix of the UI and API |
 | `-no-ui`        | `TORRAP_NO_UI`     | `false`     | Disable the UI and API |
-| `-quiet`        | `TORRAP_QUIET`     | `false`     | Do not log requests |
+| `-quiet`        | `TORRAP_QUIET`     | `false`     | Do not log requests. Log lines hold the path only, never the query string. |
 | `-log-format`   | `TORRAP_LOG_FORMAT`| `text`      | `text` or `json` |
 | `-version`      |                    |             | Print the version and exit |
 
@@ -64,7 +66,9 @@ Pass these as query parameters or request headers. If both are present, the
 
 Every echo response has an `X-Torrap-Id` header holding the captured request's
 ID. Bodies larger than `-max-body` are truncated (flagged `body_truncated`) and
-the rest is discarded; the request is never rejected for its size. Multipart
+the rest is discarded; the request is never rejected for its size. A body whose
+read fails part-way (client disconnect, 60s read timeout) keeps what arrived
+and is flagged `body_incomplete`. Multipart
 bodies are described up to their first 1000 parts.
 Forwarding headers (`X-Forwarded-For`, `X-Real-IP`) are only reported in
 `forwarded_for`; `client_ip` always comes from the TCP connection.
@@ -82,7 +86,7 @@ Forwarding headers (`X-Forwarded-For`, `X-Real-IP`) are only reported in
   "headers": {"Content-Type": ["application/json"]},
   "remote_addr": "127.0.0.1:45964", "client_ip": "127.0.0.1",
   "content_length": 8, "body_size": 8,
-  "body": "{\"hi\":1}", "body_truncated": false,
+  "body": "{\"hi\":1}", "body_truncated": false, "body_incomplete": false,
   "json": {"hi": 1},
   "tls": null
 }

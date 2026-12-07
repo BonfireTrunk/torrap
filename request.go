@@ -43,9 +43,12 @@ type Request struct {
 	Body          string              `json:"body,omitempty"`
 	BodyBase64    string              `json:"body_base64,omitempty"`
 	BodyTruncated bool                `json:"body_truncated"`
-	Form          *Form               `json:"form,omitempty"`
-	JSON          json.RawMessage     `json:"json,omitempty"`
-	TLS           *TLSInfo            `json:"tls"`
+	// BodyIncomplete is set when reading the body failed part-way, e.g. the client disconnected or
+	// the server's read timeout fired; Body then holds only what arrived.
+	BodyIncomplete bool            `json:"body_incomplete"`
+	Form           *Form           `json:"form,omitempty"`
+	JSON           json.RawMessage `json:"json,omitempty"`
+	TLS            *TLSInfo        `json:"tls"`
 }
 
 // Form holds parsed urlencoded or multipart form data.
@@ -131,7 +134,9 @@ func capture(r *http.Request, max int64) (*Request, []byte) {
 		if limit < math.MaxInt64 {
 			limit++ // one extra byte detects truncation
 		}
-		body, _ = io.ReadAll(io.LimitReader(r.Body, limit))
+		var err error
+		body, err = io.ReadAll(io.LimitReader(r.Body, limit))
+		req.BodyIncomplete = err != nil
 		if int64(len(body)) > max {
 			body = body[:max]
 			req.BodyTruncated = true
@@ -152,7 +157,7 @@ func (req *Request) fillBody(body []byte) {
 		req.Body = string(body)
 		return
 	}
-	if req.BodyTruncated { // truncation may have split a trailing rune
+	if req.BodyTruncated || req.BodyIncomplete { // a cut-off body may end in a split rune
 		for i := 1; i < utf8.UTFMax && i < len(body); i++ {
 			if utf8.Valid(body[:len(body)-i]) {
 				req.Body = string(body[:len(body)-i])
@@ -170,7 +175,7 @@ func (req *Request) parseStructured(contentType string, body []byte) {
 	}
 	switch {
 	case mt == "application/json" || strings.HasSuffix(mt, "+json"):
-		if !req.BodyTruncated && json.Valid(body) {
+		if !req.BodyTruncated && !req.BodyIncomplete && json.Valid(body) {
 			req.JSON = json.RawMessage(bytes.Clone(body))
 		}
 	case mt == "application/x-www-form-urlencoded":

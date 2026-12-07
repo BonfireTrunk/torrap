@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -82,6 +83,16 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// logTarget is the request target as received without its query, which may carry tokens.
+// OPTIONS * and absolute-form targets stay as sent.
+func logTarget(r *http.Request) string {
+	if r.RequestURI == "" { // a request built in code and passed straight to ServeHTTP
+		return r.URL.EscapedPath()
+	}
+	target, _, _ := strings.Cut(r.RequestURI, "?")
+	return target
+}
+
 func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	w := &statusWriter{ResponseWriter: rw}
@@ -91,7 +102,7 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	defer func() {
 		t.log.LogAttrs(r.Context(), slog.LevelInfo, "request",
 			slog.String("method", r.Method),
-			slog.String("path", r.URL.RequestURI()),
+			slog.String("path", logTarget(r)),
 			slog.Int("status", w.status),
 			slog.Int("size", w.size),
 			slog.Duration("duration", time.Since(start)),

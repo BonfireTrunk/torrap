@@ -21,3 +21,45 @@ func TestParseSize(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvBool(t *testing.T) {
+	tests := []struct {
+		val     string
+		want    bool
+		wantErr bool
+	}{
+		{"", false, false}, {"true", true, false}, {"1", true, false}, {"false", false, false},
+		{"yes", false, true}, {"on", false, true},
+	}
+	for _, tt := range tests {
+		t.Setenv("TORRAP_TEST_BOOL", tt.val)
+		got, err := envBool("TORRAP_TEST_BOOL")
+		if (err != nil) != tt.wantErr || got != tt.want {
+			t.Errorf("envBool(%q)=%v,%v want %v err=%v", tt.val, got, err, tt.want, tt.wantErr)
+		}
+	}
+}
+
+func TestEnvInt(t *testing.T) {
+	tests := []struct {
+		val     string
+		want    int
+		wantErr bool
+	}{
+		{"", 500, false}, {"10", 10, false}, {"-1", -1, false}, {"abc", 0, true}, {"1.5", 0, true},
+	}
+	for _, tt := range tests {
+		t.Setenv("TORRAP_TEST_INT", tt.val)
+		got, err := envInt("TORRAP_TEST_INT", 500)
+		if (err != nil) != tt.wantErr || got != tt.want {
+			t.Errorf("envInt(%q)=%d,%v want %d err=%v", tt.val, got, err, tt.want, tt.wantErr)
+		}
+	}
+}
+
+func TestRunRejectsInvalidEnv(t *testing.T) {
+	t.Setenv("TORRAP_NO_UI", "yes")
+	if err := run([]string{"-version"}); err == nil {
+		t.Fatal("run accepted TORRAP_NO_UI=yes; want an error")
+	}
+}
