@@ -1,0 +1,11 @@
+# Changelog
+
+Every release has one section here, titled `## [X.Y.Z] - YYYY-MM-DD`. The
+release workflow publishes that section as the release notes and refuses a
+release without it.
+
+## [Unreleased]
+
+- First release: the `torrap` request-echo server with its live web UI, as
+  binaries for Linux, macOS and Windows and as the image
+  `ghcr.io/bonfiretrunk/torrap`.
