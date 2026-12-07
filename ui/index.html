@@ -24,10 +24,10 @@
   <span id="conn" class="conn" role="status" aria-live="polite"><i class="dot" id="dot"></i><span id="connText">connecting</span></span>
   <span class="count" id="count" title="Captured requests">0</span>
   <input id="filter" class="filter" type="search" placeholder="Filter method, path, headers, body   ( / )" aria-label="Filter requests" autocomplete="off" spellcheck="false">
-  <button id="pause" class="btn" aria-pressed="false" title="Pause live updates">Pause</button>
-  <button id="clear" class="btn danger" title="Clear all requests">Clear</button>
-  <button id="theme" class="btn icon" aria-label="Toggle light/dark theme" title="Toggle theme">&#9680;</button>
-  <button id="help" class="btn icon" aria-label="Keyboard shortcuts" title="Shortcuts ( ? )">?</button>
+  <button type="button" id="pause" class="btn" aria-pressed="false" title="Pause live updates">Pause</button>
+  <button type="button" id="clear" class="btn danger" title="Clear all requests">Clear</button>
+  <button type="button" id="theme" class="btn icon" aria-label="Toggle light/dark theme" title="Toggle theme">&#9680;</button>
+  <button type="button" id="help" class="btn icon" aria-label="Keyboard shortcuts" title="Shortcuts ( ? )">?</button>
 </header>
 <main class="split">
   <section class="list-pane" aria-label="Requests">
@@ -36,29 +36,35 @@
       <h2>Waiting for requests&hellip;</h2>
       <p>Send anything to this server. It will show up here instantly and be echoed back.</p>
       <pre id="emptyCmd" class="code"></pre>
-      <button id="emptyCopy" class="btn">Copy command</button>
+      <button type="button" id="emptyCopy" class="btn">Copy command</button>
       <p class="hint">Add <code>?_status=418</code>, <code>?_delay=2s</code> or <code>?_raw=1</code> to shape the response.</p>
     </div>
+    <div id="noMatch" class="empty no-match" hidden>
+      <h2 id="noMatchTitle">No matching requests</h2>
+      <p>Try fewer filter terms or clear the current filter.</p>
+      <button type="button" id="clearFilter" class="btn">Clear filter</button>
+    </div>
   </section>
+  <div id="resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize request list" aria-valuemin="15" aria-valuemax="70" aria-valuenow="38" tabindex="0" title="Drag or use Left/Right arrows to resize (double-click to reset)"></div>
   <section class="detail-pane" id="detail" aria-label="Request details">
     <div id="noSel" class="noSel">Select a request</div>
     <div id="sel" hidden>
       <div class="d-head">
         <div class="d-title"><span id="dMethod" class="badge"></span><span id="dPath" class="d-path"></span></div>
         <div class="actions">
-          <button class="btn" id="aCurl">Copy as curl</button>
-          <button class="btn" id="aJson">Copy JSON</button>
-          <button class="btn" id="aReplay">Replay</button>
+          <button type="button" class="btn" id="aCurl">Copy as curl</button>
+          <button type="button" class="btn" id="aJson">Copy JSON</button>
+          <button type="button" class="btn" id="aReplay">Replay</button>
         </div>
       </div>
       <div class="tabs" role="tablist" id="tabs">
-        <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
-        <button role="tab" data-tab="headers" aria-selected="false">Headers</button>
-        <button role="tab" data-tab="query" aria-selected="false">Query</button>
-        <button role="tab" data-tab="body" aria-selected="false">Body</button>
-        <button role="tab" data-tab="raw" aria-selected="false">Raw</button>
+        <button type="button" id="tab-overview" role="tab" data-tab="overview" aria-controls="panel" aria-selected="true" tabindex="0">Overview</button>
+        <button type="button" id="tab-headers" role="tab" data-tab="headers" aria-controls="panel" aria-selected="false" tabindex="-1">Headers</button>
+        <button type="button" id="tab-query" role="tab" data-tab="query" aria-controls="panel" aria-selected="false" tabindex="-1">Query</button>
+        <button type="button" id="tab-body" role="tab" data-tab="body" aria-controls="panel" aria-selected="false" tabindex="-1">Body</button>
+        <button type="button" id="tab-raw" role="tab" data-tab="raw" aria-controls="panel" aria-selected="false" tabindex="-1">Raw</button>
       </div>
-      <div id="panel" class="panel" role="tabpanel"></div>
+      <div id="panel" class="panel" role="tabpanel" aria-labelledby="tab-overview"></div>
     </div>
   </section>
 </main>
@@ -72,6 +78,8 @@
     <dt><kbd>/</kbd></dt><dd>Focus filter</dd>
     <dt><kbd>Esc</kbd></dt><dd>Clear filter / close</dd>
     <dt><kbd>c</kbd></dt><dd>Copy as curl</dd>
+    <dt><kbd>b</kbd></dt><dd>Copy body</dd>
+    <dt><kbd>r</kbd></dt><dd>Replay request</dd>
     <dt><kbd>p</kbd></dt><dd>Pause / resume</dd>
     <dt><kbd>?</kbd></dt><dd>This help</dd>
   </dl>

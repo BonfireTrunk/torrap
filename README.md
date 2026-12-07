@@ -68,8 +68,10 @@ Every echo response has an `X-Torrap-Id` header holding the captured request's
 ID. Bodies larger than `-max-body` are truncated (flagged `body_truncated`) and
 the rest is discarded; the request is never rejected for its size. A body whose
 read fails part-way (client disconnect, 60s read timeout) keeps what arrived
-and is flagged `body_incomplete`. Multipart
-bodies are described up to their first 1000 parts.
+and is flagged `body_incomplete`. Query strings, urlencoded forms, and
+multipart bodies are parsed up to their first 1000 entries (raw URLs and bodies
+stay intact); `_status`, `_delay` and `_raw` after the 1000th query entry are
+ignored.
 Forwarding headers (`X-Forwarded-For`, `X-Real-IP`) are only reported in
 `forwarded_for`; `client_ip` always comes from the TCP connection.
 
@@ -104,13 +106,19 @@ Everything under the UI prefix (default `/_torrap`) is **not** captured.
 |----------|-------------|
 | `GET {prefix}/` | The web UI (`{prefix}` redirects here) |
 | `GET {prefix}/assets/...` | UI assets (embedded) |
-| `GET {prefix}/api/requests` | Captured requests as JSON, newest first |
-| `DELETE {prefix}/api/requests` | Clear the history (`204`) |
+| `GET {prefix}/api/requests` | Captured requests as JSON, newest first. `X-Torrap-Seq` holds the sequence number of the latest event. |
+| `DELETE {prefix}/api/requests` | Clear the history (`204`, with `X-Torrap-Seq`) |
 | `GET {prefix}/api/requests/{id}` | One captured request |
-| `GET {prefix}/api/stream` | Server-Sent Events: `event: request` per new capture, `event: clear`, heartbeat comment every 15s. A client that falls 64 events behind is disconnected so it can reconnect and reload the list. |
+| `GET {prefix}/api/stream` | Server-Sent Events: `event: request` per new capture, `event: clear` with data `{"seq":N}`, heartbeat comment every 15s. Each event's `id:` is its sequence number. A client that falls 64 events behind is disconnected so it can reconnect and reload the list. |
+
+API calls from another origin get `403`: Go's `http.CrossOriginProtection`
+checks every API method, reads included, except top-level navigations. Behind a
+proxy that rewrites `Host`, serve the UI over HTTPS (or on localhost): browsers
+then send `Sec-Fetch-Site`, and over plain HTTP the `Origin`/`Host` fallback
+blocks Clear.
 
 The UI uses only relative URLs, so it works under any mount point. Keyboard:
-`j`/`k` navigate, `/` filter, `c` copy curl, `1`-`5` tabs, `p` pause, `?` help.
+`j`/`k` navigate, `/` filter, `c` copy curl, `b` copy body, `r` replay, `1`-`5` tabs, `p` pause, `?` help.
 
 ## Embedding
 
@@ -141,8 +149,10 @@ func main() {
 one line per echoed request). `UIPrefix` may have several segments
 (`/debug/echo`) of letters, digits and ``-._~!$&'()*+,;=:@``; `New` panics on
 anything else. `t.UIPrefix()` returns the normalised prefix. If you serve `torrap` behind a server with a
-`WriteTimeout`, the SSE endpoint lifts its own write deadline via
-`http.ResponseController`.
+`WriteTimeout`, the SSE endpoint and echo responses set their own write
+deadlines via `http.ResponseController`: an echo response gets 30s once the body
+is read and any `_delay` has passed. Setting `DisableGeneralOptionsHandler: true` on
+`http.Server` lets embedded servers capture `OPTIONS *` requests.
 
 Memory: each history entry can hold up to about twice `MaxBodyBytes` (the body
 as text, plus a copy when it is JSON) plus its headers, so the defaults allow

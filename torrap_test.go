@@ -14,7 +14,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -209,6 +211,34 @@ func TestLogTarget(t *testing.T) {
 	r.RequestURI = ""
 	if got := logTarget(r); got != "/x" {
 		t.Errorf("no RequestURI: got %q want /x", got)
+	}
+}
+
+func TestSlowBodyAndDelayOutlastServerWriteTimeout(t *testing.T) {
+	srv := httptest.NewUnstartedServer(New(Options{Logger: slog.New(slog.DiscardHandler)}))
+	srv.Config.WriteTimeout = 300 * time.Millisecond
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	pr, pw := io.Pipe()
+	go func() {
+		time.Sleep(400 * time.Millisecond) // body arrives after the server WriteTimeout has passed
+		_, _ = pw.Write([]byte("late"))
+		_ = pw.Close()
+	}()
+	req, err := http.NewRequest("POST", srv.URL+"/slow?_delay=100ms", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 4
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("response lost: %v", err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || decode(t, b).Body != "late" {
+		t.Errorf("status=%d err=%v body=%s", resp.StatusCode, err, b)
 	}
 }
 
@@ -692,4 +722,491 @@ func TestMultiSegmentPrefix(t *testing.T) {
 	if loc, _ := resp.Location(); resp.StatusCode != 301 || loc.String() != srv.URL+"/debug/echo/?x=1" {
 		t.Errorf("redirect %d %v", resp.StatusCode, loc)
 	}
+}
+
+func TestUISecurityHeadersAndAssets(t *testing.T) {
+	_, srv := newTest(t, Options{})
+	const wantCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+	wantHeaders := map[string]string{
+		"X-Frame-Options":              "DENY",
+		"Referrer-Policy":              "no-referrer",
+		"Cross-Origin-Resource-Policy": "same-origin",
+		"Permissions-Policy":           "camera=(), microphone=(), geolocation=()",
+		"X-Content-Type-Options":       "nosniff",
+	}
+
+	for _, p := range []string{"/_torrap/", "/_torrap/assets/app.js", "/_torrap/assets/app.css"} {
+		resp, b := do(t, "GET", srv.URL+p, nil, nil)
+		if resp.StatusCode != http.StatusOK || len(b) == 0 {
+			t.Fatalf("GET %s: status=%d len=%d", p, resp.StatusCode, len(b))
+		}
+		for k, want := range wantHeaders {
+			if got := resp.Header.Get(k); got != want {
+				t.Errorf("GET %s: header %s=%q want %q", p, k, got, want)
+			}
+		}
+		if p == "/_torrap/" {
+			if got := resp.Header.Get("Content-Security-Policy"); got != wantCSP {
+				t.Errorf("GET %s: CSP=%q want %q", p, got, wantCSP)
+			}
+		}
+	}
+
+	resp, b := do(t, "HEAD", srv.URL+"/_torrap/assets/app.js", nil, nil)
+	if resp.StatusCode != http.StatusOK || len(b) != 0 || resp.ContentLength <= 0 {
+		t.Errorf("HEAD app.js: status=%d bodyLen=%d cl=%d", resp.StatusCode, len(b), resp.ContentLength)
+	}
+
+	for _, p := range []string{"/_torrap/assets/", "/_torrap/assets/index.html"} {
+		resp, _ := do(t, "GET", srv.URL+p, nil, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s: status=%d want 404", p, resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s: X-Content-Type-Options=%q want nosniff", p, got)
+		}
+	}
+}
+
+func TestAPICrossOriginProtection(t *testing.T) {
+	_, srv := newTest(t, Options{})
+	do(t, "GET", srv.URL+"/seed", nil, nil)
+
+	blocked := []struct {
+		name   string
+		method string
+		path   string
+		hdr    map[string]string
+	}{
+		{"delete cross-site", "DELETE", "/_torrap/api/requests", map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		{"delete evil origin", "DELETE", "/_torrap/api/requests", map[string]string{"Origin": "http://evil.example"}},
+		{"list cross-site cors", "GET", "/_torrap/api/requests", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"}},
+		{"stream cross-site cors", "GET", "/_torrap/api/stream", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"}},
+	}
+	for _, tt := range blocked {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, b := do(t, tt.method, srv.URL+tt.path, nil, tt.hdr)
+			if resp.StatusCode != http.StatusForbidden {
+				t.Errorf("%s %s: status=%d want 403 body=%s", tt.method, tt.path, resp.StatusCode, b)
+			}
+		})
+	}
+
+	resp, _ := do(t, "GET", srv.URL+"/_torrap/api/requests", nil, map[string]string{
+		"Sec-Fetch-Site": "none",
+		"Sec-Fetch-Mode": "navigate",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET navigate: status=%d want 200", resp.StatusCode)
+	}
+
+	resp, _ = do(t, "DELETE", srv.URL+"/_torrap/api/requests", nil, map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+	})
+	if resp.StatusCode != http.StatusNoContent {
+		t.Errorf("DELETE same-origin: status=%d want 204", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("DELETE same-origin: Cache-Control=%q want no-store", got)
+	}
+
+	resp, _ = do(t, "DELETE", srv.URL+"/_torrap/api/requests", nil, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Errorf("DELETE headerless CLI: status=%d want 204", resp.StatusCode)
+	}
+
+	// Behind a proxy that rewrites Host, the browser's Origin names the public host; a
+	// same-origin Sec-Fetch-Site must still be accepted.
+	proxied := map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Origin": "https://public.example"}
+	for _, m := range []string{"GET", "DELETE"} {
+		if resp, b := do(t, m, srv.URL+"/_torrap/api/requests", nil, proxied); resp.StatusCode >= 400 {
+			t.Errorf("%s behind Host-rewriting proxy: status=%d body=%s", m, resp.StatusCode, b)
+		}
+	}
+}
+
+func TestDotSegmentPathsEchoed(t *testing.T) {
+	t.Run("direct tcp", func(t *testing.T) {
+		tr, srv := newTest(t, Options{})
+		for _, target := range []string{"/_torrap/../hello", "/x/../_torrap/api/requests"} {
+			c, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target, srv.Listener.Addr())
+			resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+			if err != nil {
+				c.Close()
+				t.Fatalf("read response for %s: %v", target, err)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			c.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: status=%d body=%q", target, resp.StatusCode, b)
+			}
+			r := decode(t, b)
+			if r.Path != target {
+				t.Errorf("%s: echoed path=%q", target, r.Path)
+			}
+		}
+		if got := tr.Requests(); len(got) != 2 {
+			t.Fatalf("captured=%d want 2", len(got))
+		}
+	})
+
+	t.Run("strip prefix", func(t *testing.T) {
+		tr := New(Options{Logger: slog.New(slog.DiscardHandler)})
+		h := http.StripPrefix("/debug", tr)
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{"/debug/_torrap/../hello", "/_torrap/../hello"},
+			{"/debug/x/../_torrap/api/requests", "/x/../_torrap/api/requests"},
+		} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", tc.raw, nil)
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: status=%d body=%q", tc.raw, rec.Code, rec.Body.String())
+			}
+			r := decode(t, rec.Body.Bytes())
+			if r.Path != tc.want {
+				t.Errorf("%s: echoed path=%q want %q", tc.raw, r.Path, tc.want)
+			}
+		}
+		if got := tr.Requests(); len(got) != 2 {
+			t.Fatalf("captured=%d want 2", len(got))
+		}
+	})
+}
+
+func TestFormAndQueryFieldLimit(t *testing.T) {
+	_, srv := newTest(t, Options{})
+	var pairs []string
+	for i := range maxFormParts + 200 {
+		pairs = append(pairs, fmt.Sprintf("k%d=v", i))
+	}
+	payload := strings.Join(pairs, "&")
+
+	resp, b := do(t, "POST", srv.URL+"/form", strings.NewReader(payload), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /form: status=%d", resp.StatusCode)
+	}
+	r := decode(t, b)
+	if r.Form == nil || len(r.Form.Fields) != maxFormParts {
+		t.Errorf("form fields=%d want %d", len(r.Form.Fields), maxFormParts)
+	}
+	if r.Body != payload {
+		t.Errorf("raw body len=%d want %d", len(r.Body), len(payload))
+	}
+
+	resp, b = do(t, "GET", srv.URL+"/query?"+payload, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /query: status=%d", resp.StatusCode)
+	}
+	r = decode(t, b)
+	if len(r.Query) != maxFormParts {
+		t.Errorf("query fields=%d want %d", len(r.Query), maxFormParts)
+	}
+}
+
+func TestStreamHTTP2IdleAndHead(t *testing.T) {
+	origTimeout, origHeartbeat := sseWriteTimeout, heartbeat
+	sseWriteTimeout = 80 * time.Millisecond
+	heartbeat = 120 * time.Millisecond
+	t.Cleanup(func() {
+		sseWriteTimeout = origTimeout
+		heartbeat = origHeartbeat
+	})
+
+	tr := New(Options{Logger: slog.New(slog.DiscardHandler)})
+	srv := httptest.NewUnstartedServer(tr)
+	srv.EnableHTTP2 = true
+	srv.Config.WriteTimeout = 80 * time.Millisecond
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	client := srv.Client()
+
+	headResp, err := client.Head(srv.URL + "/_torrap/api/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBody, _ := io.ReadAll(headResp.Body)
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || len(headBody) != 0 {
+		t.Fatalf("HEAD stream: status=%d bodyLen=%d", headResp.StatusCode, len(headBody))
+	}
+	tr.hub.mu.Lock()
+	subs := len(tr.hub.subs)
+	tr.hub.mu.Unlock()
+	if subs != 0 {
+		t.Fatalf("HEAD stream leaked %d subscriber(s)", subs)
+	}
+
+	resp, err := client.Get(srv.URL + "/_torrap/api/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 {
+		t.Fatalf("GET stream: status=%d proto=%s", resp.StatusCode, resp.Proto)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(nil, 1<<20)
+	if !sc.Scan() || !strings.HasPrefix(sc.Text(), "retry:") {
+		t.Fatalf("preamble: %q", sc.Text())
+	}
+	sc.Scan() // ": connected"
+
+	// Wait past both WriteTimeout and sseWriteTimeout and across at least one heartbeat.
+	time.Sleep(250 * time.Millisecond)
+
+	echoResp, err := client.Get(srv.URL + "/after-idle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, echoResp.Body)
+	echoResp.Body.Close()
+
+	type ev struct{ name, data string }
+	got := make(chan ev, 1)
+	go func() {
+		n, d := readEvent(t, sc)
+		got <- ev{n, d}
+	}()
+	select {
+	case e := <-got:
+		var r Request
+		if e.name != "request" || json.Unmarshal([]byte(e.data), &r) != nil || r.Path != "/after-idle" {
+			t.Fatalf("unexpected event: %+v", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("HTTP/2 stream died while idle")
+	}
+}
+
+func TestConcurrentCaptureAndClearOrder(t *testing.T) {
+	tr, srv := newTest(t, Options{History: 100})
+	resp, err := http.Get(srv.URL + "/_torrap/api/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(nil, 1<<20)
+	if !sc.Scan() || !strings.HasPrefix(sc.Text(), "retry:") {
+		t.Fatalf("preamble: %q", sc.Text())
+	}
+	sc.Scan() // ": connected"
+
+	const (
+		captureWorkers = 4
+		perWorker      = 5
+		clearCalls     = 4
+		totalEvents    = captureWorkers*perWorker + clearCalls
+	)
+
+	type sseFrame struct {
+		seq  uint64
+		name string
+		data string
+	}
+	framesCh := make(chan []sseFrame, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		frames := make([]sseFrame, 0, totalEvents)
+		var idStr, name, data string
+		for len(frames) < totalEvents && sc.Scan() {
+			line := sc.Text()
+			switch {
+			case strings.HasPrefix(line, "id: "):
+				idStr = line[4:]
+			case strings.HasPrefix(line, "event: "):
+				name = line[7:]
+			case strings.HasPrefix(line, "data: "):
+				data = line[6:]
+			case line == "" && name != "":
+				seq, err := strconv.ParseUint(idStr, 10, 64)
+				if err != nil {
+					errCh <- fmt.Errorf("invalid sse id %q: %w", idStr, err)
+					return
+				}
+				frames = append(frames, sseFrame{seq: seq, name: name, data: data})
+				idStr, name, data = "", "", ""
+			}
+		}
+		if len(frames) != totalEvents {
+			errCh <- fmt.Errorf("got %d frames want %d (scan err: %v)", len(frames), totalEvents, sc.Err())
+			return
+		}
+		framesCh <- frames
+	}()
+
+	var wg sync.WaitGroup
+	for w := range captureWorkers {
+		wg.Go(func() {
+			for i := range perWorker {
+				do(t, "GET", fmt.Sprintf("%s/w%d/%d", srv.URL, w, i), nil, nil)
+			}
+		})
+	}
+	wg.Go(func() {
+		for range clearCalls {
+			time.Sleep(2 * time.Millisecond)
+			tr.Clear()
+		}
+	})
+	wg.Wait()
+
+	var frames []sseFrame
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	case frames = <-framesCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for concurrent SSE events")
+	}
+
+	var wantIDs []string
+	var lastSeq uint64
+	for _, f := range frames {
+		if f.seq <= lastSeq {
+			t.Fatalf("SSE seq not strictly increasing: %d after %d", f.seq, lastSeq)
+		}
+		lastSeq = f.seq
+		switch f.name {
+		case "clear":
+			wantIDs = nil
+		case "request":
+			var r Request
+			if err := json.Unmarshal([]byte(f.data), &r); err != nil {
+				t.Fatalf("unmarshal request frame: %v", err)
+			}
+			wantIDs = append([]string{r.ID}, wantIDs...)
+		default:
+			t.Fatalf("unexpected event name %q", f.name)
+		}
+	}
+
+	listResp, b := do(t, "GET", srv.URL+"/_torrap/api/requests", nil, nil)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("list status=%d", listResp.StatusCode)
+	}
+	gotSeq, err := strconv.ParseUint(listResp.Header.Get("X-Torrap-Seq"), 10, 64)
+	if err != nil || gotSeq != lastSeq {
+		t.Fatalf("X-Torrap-Seq=%q (%v) want %d", listResp.Header.Get("X-Torrap-Seq"), err, lastSeq)
+	}
+	var list []Request
+	if err := json.Unmarshal(b, &list); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	if len(list) != len(wantIDs) {
+		t.Fatalf("list len=%d want %d", len(list), len(wantIDs))
+	}
+	for i := range list {
+		if list[i].ID != wantIDs[i] {
+			t.Fatalf("list[%d].ID=%s want %s", i, list[i].ID, wantIDs[i])
+		}
+	}
+}
+
+func TestDeeplyNestedJSONNoIndentBlowup(t *testing.T) {
+	_, srv := newTest(t, Options{})
+	deep := strings.Repeat("[", 200) + "1" + strings.Repeat("]", 200)
+	resp, b := do(t, "POST", srv.URL+"/deep", strings.NewReader(deep), map[string]string{
+		"Content-Type": "application/json",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	if len(b) >= 10<<10 {
+		t.Fatalf("response too large (%d bytes); deeply nested JSON should not be indented", len(b))
+	}
+	r := decode(t, b)
+	if string(r.JSON) != deep {
+		t.Errorf("json mismatch: got len %d want len %d", len(r.JSON), len(deep))
+	}
+}
+
+func TestMountedRedundantSlashAndColonPrefix(t *testing.T) {
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	t.Run("redundant slash under StripPrefix", func(t *testing.T) {
+		tr := New(Options{Logger: slog.New(slog.DiscardHandler)})
+		srv := httptest.NewServer(http.StripPrefix("/debug", tr))
+		t.Cleanup(srv.Close)
+
+		resp, err := noRedirect.Get(srv.URL + "/debug/_torrap//assets/app.css")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || len(b) == 0 {
+			t.Fatalf("status=%d loc=%q len=%d", resp.StatusCode, resp.Header.Get("Location"), len(b))
+		}
+	})
+
+	t.Run("colon prefix relative redirect", func(t *testing.T) {
+		tr := New(Options{UIPrefix: "/v1:ui", Logger: slog.New(slog.DiscardHandler)})
+		srv := httptest.NewServer(http.StripPrefix("/debug", tr))
+		t.Cleanup(srv.Close)
+
+		resp, err := noRedirect.Get(srv.URL + "/debug/v1:ui")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "./v1:ui/" {
+			t.Fatalf("redirect: status=%d location=%q", resp.StatusCode, resp.Header.Get("Location"))
+		}
+		if loc, err := resp.Location(); err != nil || loc.String() != srv.URL+"/debug/v1:ui/" {
+			t.Fatalf("resolved location=%v err=%v", loc, err)
+		}
+	})
+}
+
+func TestStatus205DrainErrBinaryTailAndOriginGet(t *testing.T) {
+	t.Run("status 205 has empty body", func(t *testing.T) {
+		_, srv := newTest(t, Options{})
+		resp, b := do(t, "GET", srv.URL+"/?_status=205", nil, nil)
+		if resp.StatusCode != http.StatusResetContent || len(b) != 0 || resp.Header.Get("Content-Length") != "0" {
+			t.Errorf("205: status=%d bodyLen=%d cl=%q", resp.StatusCode, len(b), resp.Header.Get("Content-Length"))
+		}
+	})
+
+	t.Run("drain error flags incomplete", func(t *testing.T) {
+		body := io.MultiReader(strings.NewReader("0123456789EXTRA"), iotest.ErrReader(io.ErrUnexpectedEOF))
+		req, _ := capture(httptest.NewRequest("POST", "/drain", body), 10)
+		if !req.BodyTruncated || !req.BodyIncomplete || req.Body != "0123456789" {
+			t.Errorf("drain err: truncated=%v incomplete=%v body=%q", req.BodyTruncated, req.BodyIncomplete, req.Body)
+		}
+	})
+
+	t.Run("truncated binary tail uses base64", func(t *testing.T) {
+		_, srv := newTest(t, Options{MaxBodyBytes: 10})
+		_, b := do(t, "POST", srv.URL+"/bin", strings.NewReader("123456789\xffX"), nil)
+		r := decode(t, b)
+		wantB64 := base64.StdEncoding.EncodeToString([]byte("123456789\xff"))
+		if !r.BodyTruncated || r.Body != "" || r.BodyBase64 != wantB64 {
+			t.Errorf("binary tail: truncated=%v body=%q b64=%q want %q", r.BodyTruncated, r.Body, r.BodyBase64, wantB64)
+		}
+	})
+
+	t.Run("GET api rejects foreign Origin without Sec-Fetch-Site", func(t *testing.T) {
+		_, srv := newTest(t, Options{})
+		resp, b := do(t, "GET", srv.URL+"/_torrap/api/requests", nil, map[string]string{
+			"Origin": "http://evil.example",
+		})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("GET foreign Origin: status=%d want 403 body=%s", resp.StatusCode, b)
+		}
+	})
 }

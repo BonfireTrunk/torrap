@@ -8,6 +8,7 @@ import "sync"
 type store struct {
 	mu    sync.RWMutex
 	size  int // <=0 means disabled
+	seq   uint64
 	buf   []*Request
 	next  int // index of the slot to write next
 	count int
@@ -22,24 +23,28 @@ func newStore(size int) *store {
 	return s
 }
 
-// add stores r. The store keeps the pointer: r must not be modified later.
-func (s *store) add(r *Request) {
-	if s.size <= 0 {
-		return
-	}
+// add stores r (when history is enabled) and publishes it to h under a single
+// lock so ring state and SSE sequence order never diverge. The store keeps the
+// pointer: r must not be modified later.
+func (s *store) add(r *Request, h *hub) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if old := s.buf[s.next]; old != nil {
-		delete(s.byID, old.ID)
+	s.seq++
+	if s.size > 0 {
+		if old := s.buf[s.next]; old != nil {
+			delete(s.byID, old.ID)
+		}
+		s.buf[s.next] = r
+		s.byID[r.ID] = r
+		s.next = (s.next + 1) % s.size
+		s.count = min(s.count+1, s.size)
 	}
-	s.buf[s.next] = r
-	s.byID[r.ID] = r
-	s.next = (s.next + 1) % s.size
-	s.count = min(s.count+1, s.size)
+	h.publish(event{seq: s.seq, name: "request", req: r})
+	return s.seq
 }
 
-// list returns the requests newest-first.
-func (s *store) list() []Request {
+// listWithSeq returns the requests newest-first along with the current sequence.
+func (s *store) listWithSeq() ([]Request, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Request, 0, s.count)
@@ -47,6 +52,12 @@ func (s *store) list() []Request {
 		idx := (s.next - 1 - i + s.size) % s.size
 		out = append(out, *s.buf[idx])
 	}
+	return out, s.seq
+}
+
+// list returns the requests newest-first.
+func (s *store) list() []Request {
+	out, _ := s.listWithSeq()
 	return out
 }
 
@@ -59,16 +70,20 @@ func (s *store) get(id string) (Request, bool) {
 	return Request{}, false
 }
 
-func (s *store) clear() {
+func (s *store) clear(h *hub) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.seq++
 	clear(s.buf)
 	clear(s.byID)
 	s.next, s.count = 0, 0
+	h.publish(event{seq: s.seq, name: "clear"})
+	return s.seq
 }
 
 // event is something broadcast to SSE subscribers.
 type event struct {
+	seq  uint64
 	name string // "request" or "clear"
 	req  *Request
 }

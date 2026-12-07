@@ -76,10 +76,28 @@ type TLSInfo struct {
 // maxDiscard bounds how much of an oversized body we read just to drain it.
 const maxDiscard = 64 << 20
 
-// maxFormParts bounds how many multipart parts are described, so a body made
-// of thousands of tiny parts cannot amplify into a much larger stored form
-// (the same default limit as mime/multipart's ReadForm).
+// maxFormParts bounds how many query parameters, urlencoded fields, or
+// multipart parts are parsed, so a body or query made of thousands of tiny
+// entries cannot amplify into a much larger stored structure (the same default
+// limit as mime/multipart's ReadForm).
 const maxFormParts = 1000
+
+// cutAfterN returns the prefix of s before the n-th occurrence of sep,
+// bounding the number of sep-delimited pairs to at most n.
+func cutAfterN(s string, sep byte, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	for i := range len(s) {
+		if s[i] == sep {
+			n--
+			if n == 0 {
+				return s[:i]
+			}
+		}
+	}
+	return s
+}
 
 func newID() string {
 	var b [6]byte
@@ -90,6 +108,10 @@ func newID() string {
 // capture builds a Request from r, reading at most max body bytes. It also
 // returns the captured body bytes, which are not retained in the Request.
 func capture(r *http.Request, max int64) (*Request, []byte) {
+	q, _ := url.ParseQuery(cutAfterN(r.URL.RawQuery, '&', maxFormParts))
+	if q == nil {
+		q = map[string][]string{}
+	}
 	req := &Request{
 		ID:            newID(),
 		Time:          time.Now().UTC(),
@@ -97,14 +119,11 @@ func capture(r *http.Request, max int64) (*Request, []byte) {
 		Scheme:        "http",
 		Host:          r.Host,
 		Path:          r.URL.Path,
-		Query:         map[string][]string(r.URL.Query()),
+		Query:         map[string][]string(q),
 		Proto:         r.Proto,
 		Headers:       map[string][]string(r.Header.Clone()),
 		RemoteAddr:    r.RemoteAddr,
 		ContentLength: r.ContentLength,
-	}
-	if req.Query == nil {
-		req.Query = map[string][]string{}
 	}
 	if r.TLS != nil {
 		req.Scheme = "https"
@@ -140,7 +159,9 @@ func capture(r *http.Request, max int64) (*Request, []byte) {
 		if int64(len(body)) > max {
 			body = body[:max]
 			req.BodyTruncated = true
-			_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, maxDiscard))
+			if _, drainErr := io.Copy(io.Discard, io.LimitReader(r.Body, maxDiscard)); drainErr != nil {
+				req.BodyIncomplete = true
+			}
 		}
 		req.BodySize = len(body)
 		req.fillBody(body)
@@ -159,13 +180,54 @@ func (req *Request) fillBody(body []byte) {
 	}
 	if req.BodyTruncated || req.BodyIncomplete { // a cut-off body may end in a split rune
 		for i := 1; i < utf8.UTFMax && i < len(body); i++ {
-			if utf8.Valid(body[:len(body)-i]) {
+			if utf8.Valid(body[:len(body)-i]) && isIncompleteUTF8Prefix(body[len(body)-i:]) {
 				req.Body = string(body[:len(body)-i])
 				return
 			}
 		}
 	}
 	req.BodyBase64 = base64.StdEncoding.EncodeToString(body)
+}
+
+// isIncompleteUTF8Prefix reports whether tail is a strict non-empty prefix of
+// a valid RFC 3629 multi-byte UTF-8 sequence.
+func isIncompleteUTF8Prefix(tail []byte) bool {
+	if len(tail) == 0 || len(tail) >= utf8.UTFMax {
+		return false
+	}
+	b0 := tail[0]
+	var width int
+	var lo1, hi1 byte = 0x80, 0xbf
+	switch {
+	case b0 >= 0xc2 && b0 <= 0xdf:
+		width = 2
+	case b0 == 0xe0:
+		width, lo1 = 3, 0xa0
+	case b0 >= 0xe1 && b0 <= 0xec || b0 >= 0xee && b0 <= 0xef:
+		width = 3
+	case b0 == 0xed:
+		width, hi1 = 3, 0x9f
+	case b0 == 0xf0:
+		width, lo1 = 4, 0x90
+	case b0 >= 0xf1 && b0 <= 0xf3:
+		width = 4
+	case b0 == 0xf4:
+		width, hi1 = 4, 0x8f
+	default:
+		return false
+	}
+	if len(tail) >= width {
+		return false
+	}
+	if len(tail) >= 2 && (tail[1] < lo1 || tail[1] > hi1) {
+		return false
+	}
+	for _, b := range tail[min(len(tail), 2):] {
+		if b < 0x80 || b > 0xbf {
+			return false
+		}
+	}
+	return true
 }
 
 func (req *Request) parseStructured(contentType string, body []byte) {
@@ -180,7 +242,7 @@ func (req *Request) parseStructured(contentType string, body []byte) {
 		}
 	case mt == "application/x-www-form-urlencoded":
 		// Keep whatever parsed: one malformed pair should not hide the rest.
-		if vals, _ := url.ParseQuery(string(body)); len(vals) > 0 {
+		if vals, _ := url.ParseQuery(cutAfterN(string(body), '&', maxFormParts)); len(vals) > 0 {
 			req.Form = &Form{Fields: vals}
 		}
 	case strings.HasPrefix(mt, "multipart/"):
