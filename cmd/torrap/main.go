@@ -22,7 +22,7 @@ import (
 	"github.com/BonfireTrunk/torrap"
 )
 
-// version is overridden at build time: -ldflags "-X main.version=v1.2.3".
+// version is overridden at build time: -ldflags "-X main.version=1.2.3".
 var version = "dev"
 
 func main() {
