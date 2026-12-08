@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1374,11 +1375,51 @@ func TestSplitCaptureAndUIHandlers(t *testing.T) {
 		if got := trCopy.Requests(); len(got) != 1 || got[0].Path != "/copied" {
 			t.Fatalf("shared store mismatch: %+v", got)
 		}
-		if n := cp.Ack(1); n != 1 {
-			t.Fatalf("Ack on copy=%d want 1", n)
+		if n := cp.store.ack(1); n != 1 {
+			t.Fatalf("ack on copy=%d want 1", n)
 		}
 		if got := trCopy.Requests(); len(got) != 0 {
-			t.Fatalf("expected empty after Ack on copy: %+v", got)
+			t.Fatalf("expected empty after ack on copy: %+v", got)
+		}
+	})
+
+	// Dot-segment paths cleaning to the UI root redirect back to the mount root
+	// for raw RFC 3986 clients rather than duplicating the prefix segment.
+	t.Run("dot-segment root redirects", func(t *testing.T) {
+		trRoot := New(Options{Logger: slog.New(slog.DiscardHandler)})
+		cases := []struct {
+			name    string
+			handler http.Handler
+			target  string
+			wantLoc string
+			wantURL string
+		}{
+			{"combined dot", trRoot, "/_torrap/.?x=1", "./?x=1", "http://example.test/_torrap/?x=1"},
+			{"combined parent", trRoot, "/_torrap/a/..", "../", "http://example.test/_torrap/"},
+			{"combined strip-prefix dot", http.StripPrefix("/debug", trRoot), "/debug/_torrap/.", "./", "http://example.test/debug/_torrap/"},
+			{"ui handler dot", http.StripPrefix("/v/secret", trRoot.UIHandler()), "/v/secret/.", "./", "http://example.test/v/secret/"},
+			{"ui handler parent", http.StripPrefix("/v/secret", trRoot.UIHandler()), "/v/secret/a/..", "../", "http://example.test/v/secret/"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				tc.handler.ServeHTTP(rec, httptest.NewRequest("GET", tc.target, nil))
+				loc := rec.Header().Get("Location")
+				if rec.Code != http.StatusMovedPermanently || loc != tc.wantLoc {
+					t.Fatalf("GET %s: status=%d loc=%q want 301 %q", tc.target, rec.Code, loc, tc.wantLoc)
+				}
+				baseURL, err := url.Parse("http://example.test" + tc.target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := url.Parse(loc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := baseURL.ResolveReference(ref).String(); got != tc.wantURL {
+					t.Errorf("resolved %q against %q = %q want %q", loc, baseURL, got, tc.wantURL)
+				}
+			})
 		}
 	})
 
@@ -1425,8 +1466,8 @@ func TestStoreLazyGrowthAndAck(t *testing.T) {
 	if tr.store.buf != nil || tr.store.byID != nil {
 		t.Fatalf("fresh store allocated eagerly: buf=%v byID=%v", tr.store.buf != nil, tr.store.byID != nil)
 	}
-	if n := tr.Ack(5); n != 0 {
-		t.Fatalf("Ack on empty store=%d want 0", n)
+	if n := tr.store.ack(5); n != 0 {
+		t.Fatalf("ack on empty store=%d want 0", n)
 	}
 
 	// Subscribe to SSE to verify Ack never broadcasts a clear event.
@@ -1451,14 +1492,14 @@ func TestStoreLazyGrowthAndAck(t *testing.T) {
 	if len(tr.store.buf) != 4 {
 		t.Fatalf("cap after 3 adds=%d want 4", len(tr.store.buf))
 	}
-	if n := tr.Ack(0); n != 0 {
-		t.Fatalf("Ack(0)=%d want 0", n)
+	if n := tr.store.ack(0); n != 0 {
+		t.Fatalf("ack(0)=%d want 0", n)
 	}
-	if n := tr.Ack(2); n != 2 {
-		t.Fatalf("Ack(2)=%d want 2", n)
+	if n := tr.store.ack(2); n != 2 {
+		t.Fatalf("ack(2)=%d want 2", n)
 	}
-	if n := tr.Ack(2); n != 0 {
-		t.Fatalf("duplicate Ack(2)=%d want 0", n)
+	if n := tr.store.ack(2); n != 0 {
+		t.Fatalf("duplicate ack(2)=%d want 0", n)
 	}
 	if _, ok := tr.store.get(r1.ID); ok {
 		t.Error("acked r1 still in store")
@@ -1499,8 +1540,8 @@ func TestStoreLazyGrowthAndAck(t *testing.T) {
 	if len(got) != 10 || got[0].Path != "/r15" || got[9].Path != "/r6" {
 		t.Fatalf("full ring: len=%d newest=%q oldest=%q", len(got), got[0].Path, got[len(got)-1].Path)
 	}
-	if n := tr.Ack(12); n != 7 { // evicts r6..r12
-		t.Fatalf("Ack(12)=%d want 7", n)
+	if n := tr.store.ack(12); n != 7 { // evicts r6..r12
+		t.Fatalf("ack(12)=%d want 7", n)
 	}
 	got = tr.Requests()
 	if len(got) != 3 || got[0].Path != "/r15" || got[2].Path != "/r13" {
@@ -1508,8 +1549,8 @@ func TestStoreLazyGrowthAndAck(t *testing.T) {
 	}
 
 	// Full ack empties store and releases backing slice/map without advancing X-Torrap-Seq.
-	if n := tr.Ack(15); n != 3 {
-		t.Fatalf("Ack(15)=%d want 3", n)
+	if n := tr.store.ack(15); n != 3 {
+		t.Fatalf("ack(15)=%d want 3", n)
 	}
 	if tr.store.buf != nil || tr.store.byID != nil {
 		t.Errorf("fully acked store retained memory: buf=%v byID=%v", tr.store.buf != nil, tr.store.byID != nil)
@@ -1628,31 +1669,69 @@ func TestSingleCopyJSON(t *testing.T) {
 }
 
 func TestLimits(t *testing.T) {
-	t.Run("Limits precedence and inspection", func(t *testing.T) {
-		tr := New(Options{
-			MaxBodyBytes: 128,
-			History:      10,
-			Limits: Limits{
-				MaxBodyBytes:   256,
-				History:        20,
-				MaxDelay:       5 * time.Second,
-				MaxStreams:     4,
-				DisableRawHTML: true,
-				DrainOnACK:     true,
+	t.Run("Limits precedence and round-trip", func(t *testing.T) {
+		cases := []struct {
+			name string
+			opts Options
+			want Limits
+		}{
+			{
+				name: "defaults",
+				opts: Options{},
+				want: Limits{
+					MaxBodyBytes: DefaultMaxBodyBytes,
+					History:      DefaultHistory,
+					MaxDelay:     MaxDelay,
+				},
 			},
-			Logger: slog.New(slog.DiscardHandler),
-		})
-		got := tr.Limits()
-		want := Limits{
-			MaxBodyBytes:   256,
-			History:        20,
-			MaxDelay:       5 * time.Second,
-			MaxStreams:     4,
-			DisableRawHTML: true,
-			DrainOnACK:     true,
+			{
+				name: "Limits override shorthand fields",
+				opts: Options{
+					MaxBodyBytes: 128,
+					History:      10,
+					Limits: Limits{
+						MaxBodyBytes:   256,
+						History:        20,
+						MaxDelay:       5 * time.Second,
+						MaxStreams:     4,
+						DisableRawHTML: true,
+					},
+				},
+				want: Limits{
+					MaxBodyBytes:   256,
+					History:        20,
+					MaxDelay:       5 * time.Second,
+					MaxStreams:     4,
+					DisableRawHTML: true,
+				},
+			},
+			{
+				name: "disabled history and delay normalize to -1",
+				opts: Options{
+					Limits: Limits{
+						History:  -5,
+						MaxDelay: -5 * time.Second,
+					},
+				},
+				want: Limits{
+					MaxBodyBytes: DefaultMaxBodyBytes,
+					History:      -1,
+					MaxDelay:     -1,
+				},
+			},
 		}
-		if got != want {
-			t.Fatalf("Limits()=%+v want %+v", got, want)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tc.opts.Logger = slog.New(slog.DiscardHandler)
+				tr1 := New(tc.opts)
+				if got := tr1.Limits(); got != tc.want {
+					t.Fatalf("Limits()=%+v want %+v", got, tc.want)
+				}
+				tr2 := New(Options{Limits: tr1.Limits(), Logger: slog.New(slog.DiscardHandler)})
+				if got := tr2.Limits(); got != tc.want {
+					t.Fatalf("round-trip Limits()=%+v want %+v", got, tc.want)
+				}
+			})
 		}
 	})
 
@@ -1665,7 +1744,9 @@ func TestLimits(t *testing.T) {
 			t.Fatalf("clamped delay: status=%d elapsed=%v", resp.StatusCode, el)
 		}
 
-		_, srvDisabled := newTest(t, Options{Limits: Limits{MaxDelay: -1}})
+		trDisabled := New(Options{Limits: Limits{MaxDelay: -1}, Logger: slog.New(slog.DiscardHandler)})
+		// Round-tripping Limits() through New must keep delays disabled.
+		_, srvDisabled := newTest(t, Options{Limits: trDisabled.Limits()})
 		start = time.Now()
 		resp, _ = do(t, "GET", srvDisabled.URL+"/?_delay=500ms", nil, nil)
 		el = time.Since(start)

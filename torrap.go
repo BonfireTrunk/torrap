@@ -26,29 +26,27 @@ const (
 
 // Limits configures per-instance resource and response caps on a [Torrap].
 // Its zero value selects the package defaults ([DefaultMaxBodyBytes],
-// [DefaultHistory], [MaxDelay], raw HTML allowed, unlimited streams, no
-// drain-on-ACK).
+// [DefaultHistory], [MaxDelay], raw HTML allowed, unlimited streams).
 type Limits struct {
 	// MaxBodyBytes caps how much of a request body is captured and echoed.
 	// <= 0 selects [DefaultMaxBodyBytes] (1 MiB).
 	MaxBodyBytes int64
 	// History is the size of the captured-request ring buffer. 0 selects
-	// [DefaultHistory] (500); a negative value disables history.
+	// [DefaultHistory] (500); a negative value disables history (reported as
+	// -1 by [Torrap.Limits]).
 	History int
 	// MaxDelay caps the _delay / X-Torrap-Delay response knob. 0 selects
-	// [MaxDelay] (30s); a negative value disables delays (caps them to 0).
+	// [MaxDelay] (30s); a negative value disables delays (reported as -1 by
+	// [Torrap.Limits]).
 	MaxDelay time.Duration
 	// MaxStreams caps concurrent SSE (/api/stream) connections. <= 0 means
 	// unlimited.
 	MaxStreams int
 	// DisableRawHTML forces _raw responses whose Content-Type could render
-	// active document content (HTML, XHTML, SVG, XML, PDF, XSL, or unparsable
-	// media types) to be served as text/plain; charset=utf-8 with
-	// Content-Disposition: attachment.
+	// active document content (HTML, XHTML, SVG, XML, PDF, XSL,
+	// multipart/x-mixed-replace, or unparsable media types) to be served as
+	// text/plain; charset=utf-8 with Content-Disposition: attachment.
 	DisableRawHTML bool
-	// DrainOnACK records whether browser clients should drain acknowledged
-	// captures from server memory.
-	DrainOnACK bool
 }
 
 // Options configures a [Torrap]. The zero value is ready to use.
@@ -93,7 +91,6 @@ type Torrap struct {
 	log            *slog.Logger
 	ui             bool
 	disableRawHTML bool
-	drainOnACK     bool
 
 	store *store
 	hub   *hub
@@ -117,15 +114,18 @@ func New(opts Options) *Torrap {
 	if history == 0 {
 		history = opts.History
 	}
-	if history == 0 {
+	switch {
+	case history == 0:
 		history = DefaultHistory
+	case history < 0:
+		history = -1
 	}
 	maxDelay := opts.Limits.MaxDelay
 	switch {
 	case maxDelay == 0:
 		maxDelay = MaxDelay
 	case maxDelay < 0:
-		maxDelay = 0
+		maxDelay = -1
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -140,7 +140,6 @@ func New(opts Options) *Torrap {
 		log:            logger,
 		ui:             !opts.DisableUI,
 		disableRawHTML: opts.Limits.DisableRawHTML,
-		drainOnACK:     opts.Limits.DrainOnACK,
 		store:          newStore(history),
 		hub:            newHub(),
 	}
@@ -177,15 +176,17 @@ func (t *Torrap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// cross route boundaries.
 		esc := r.URL.EscapedPath()
 		if esc == t.prefix {
-			t.serveUI(w, r, "", strings.Count(t.prefix, "/"), path.Base(t.prefix))
+			t.serveUI(w, r, "", strings.Count(t.prefix, "/"), bareTarget(path.Base(t.prefix)))
 			return
 		}
 		if strings.HasPrefix(esc, t.prefix+"/") {
-			if rel, ok := cleanUIRelPath(strings.TrimPrefix(esc, t.prefix)); ok {
+			rem := strings.TrimPrefix(esc, t.prefix)
+			if rel, ok := cleanUIRelPath(rem); ok {
 				if rel == "/" && !strings.HasSuffix(esc, "/") {
-					rel = ""
+					t.serveUI(w, r, "", strings.Count(t.prefix, "/"), dotRedirectTarget(rem))
+					return
 				}
-				t.serveUI(w, r, rel, strings.Count(t.prefix, "/"), path.Base(t.prefix))
+				t.serveUI(w, r, rel, strings.Count(t.prefix, "/"), "")
 				return
 			}
 		}
@@ -222,6 +223,8 @@ func (t *Torrap) UIHandler() http.Handler {
 func (t *Torrap) UIPrefix() string { return t.prefix }
 
 // Limits returns the resolved resource and response limits active on t.
+// Passing the result back into [New] via [Options.Limits] reproduces the same
+// effective limits.
 func (t *Torrap) Limits() Limits {
 	return Limits{
 		MaxBodyBytes:   t.max,
@@ -229,7 +232,6 @@ func (t *Torrap) Limits() Limits {
 		MaxDelay:       t.maxDelay,
 		MaxStreams:     t.maxStreams,
 		DisableRawHTML: t.disableRawHTML,
-		DrainOnACK:     t.drainOnACK,
 	}
 }
 
@@ -241,13 +243,6 @@ func (t *Torrap) Requests() []Request {
 		list[i] = list[i].clone()
 	}
 	return list
-}
-
-// Ack evicts captured requests with sequence numbers <= seq from memory and
-// returns the number of evicted requests. Unlike [Torrap.Clear], Ack does not
-// advance the event sequence or broadcast a clear event to SSE subscribers.
-func (t *Torrap) Ack(seq uint64) int {
-	return t.store.ack(seq)
 }
 
 func (t *Torrap) clearWithSeq() uint64 {

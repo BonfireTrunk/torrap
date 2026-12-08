@@ -53,7 +53,9 @@ func parseControls(r *http.Request, q map[string][]string, maxDelay time.Duratio
 		if e != nil || d < 0 {
 			return c, fmt.Errorf("invalid delay %q: want a non-negative Go duration such as 250ms or 2s", v)
 		}
-		c.delay = min(d, maxDelay)
+		if maxDelay > 0 {
+			c.delay = min(d, maxDelay)
+		}
 	}
 	if v := knob(r, qv, "_raw", "X-Torrap-Raw"); v != "" {
 		b, e := strconv.ParseBool(v)

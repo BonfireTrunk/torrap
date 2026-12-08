@@ -144,7 +144,7 @@ func (h uiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.t.serveUI(w, r, "/", 1, "")
 			return
 		}
-		h.t.serveUI(w, r, "", 1, base)
+		h.t.serveUI(w, r, "", 1, bareTarget(base))
 		return
 	}
 	// http.StripPrefix("/ui/", ...) leaves relative remainders like "assets/app.js".
@@ -158,14 +158,13 @@ func (h uiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rel == "/" && !strings.HasSuffix(esc, "/") {
-		base, _ := rawMountBase(r)
-		h.t.serveUI(w, r, "", 1, base)
+		h.t.serveUI(w, r, "", 1, dotRedirectTarget(esc))
 		return
 	}
 	h.t.serveUI(w, r, rel, 1, "")
 }
 
-func (t *Torrap) serveUI(w http.ResponseWriter, r *http.Request, relPath string, depth int, redirectBase string) {
+func (t *Torrap) serveUI(w http.ResponseWriter, r *http.Request, relPath string, depth int, redirectTarget string) {
 	setUIHeaders(w.Header())
 	assets := loadUIAssets()
 
@@ -174,7 +173,7 @@ func (t *Torrap) serveUI(w http.ResponseWriter, r *http.Request, relPath string,
 		if !allowMethods(w, r, http.MethodGet, http.MethodHead) {
 			return
 		}
-		redirectToSlash(w, r, redirectBase)
+		redirectRelative(w, r, redirectTarget)
 	case relPath == "/":
 		if !allowMethods(w, r, http.MethodGet, http.MethodHead) {
 			return
@@ -242,17 +241,49 @@ func allowMethods(w http.ResponseWriter, r *http.Request, allowed ...string) boo
 	return false
 }
 
-// redirectToSlash emits a relative 301 redirect so mounting behind
-// http.StripPrefix keeps working without leaking or dropping the outer mount.
-func redirectToSlash(w http.ResponseWriter, r *http.Request, base string) {
-	target := "./"
-	if base != "" && base != "." && base != "/" {
-		target = base + "/"
-		if strings.Contains(base, ":") {
-			// RFC 3986: a relative first segment containing ":" must start with "./"
-			// so clients do not parse the prefix before ":" as a URI scheme.
-			target = "./" + target
+func bareTarget(base string) string {
+	if base == "" || base == "." || base == "/" {
+		return "./"
+	}
+	if strings.Contains(base, ":") {
+		// RFC 3986: a relative first segment containing ":" must start with "./"
+		// so clients do not parse the prefix before ":" as a URI scheme.
+		return "./" + base + "/"
+	}
+	return base + "/"
+}
+
+// dotRedirectTarget computes the relative redirect from a non-slashed path
+// under the mount root that cleans back to "/" (such as "/." or "/a/..") so
+// raw RFC 3986 clients resolve it back to the mount root's trailing slash.
+func dotRedirectTarget(rem string) string {
+	dir := rem[:strings.LastIndex(rem, "/")+1]
+	if dir == "/" {
+		return "./"
+	}
+	depth := 0
+	for seg := range strings.SplitSeq(dir[1:len(dir)-1], "/") {
+		switch seg {
+		case ".":
+		case "..":
+			if depth > 0 {
+				depth--
+			}
+		default:
+			depth++
 		}
+	}
+	if depth == 0 {
+		return "./"
+	}
+	return strings.Repeat("../", depth)
+}
+
+// redirectRelative emits a relative 301 redirect so mounting behind
+// http.StripPrefix keeps working without leaking or dropping the outer mount.
+func redirectRelative(w http.ResponseWriter, r *http.Request, target string) {
+	if target == "" {
+		target = "./"
 	}
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
