@@ -14,8 +14,21 @@ const state = {
   clearSeq: 0, loadSeq: 0, inflight: null, rawBody: false, replaying: false
 };
 let initialHash = location.hash.slice(1);
-// Number of path segments in the UI prefix (set by the server), used to find the echo server's mount point.
+// Number of path segments in the UI prefix (set by the server), used to find the echo server's mount point
+// unless overridden by a dedicated capture URL in <meta name="torrap-send">.
 const DEPTH = Math.max(1, parseInt(document.querySelector('meta[name="torrap-depth"]')?.content, 10) || 1);
+const SEND_BASE = (() => {
+  const raw = document.querySelector('meta[name="torrap-send"]')?.content?.trim();
+  if (!raw) return null;
+  try {
+    const u = new URL(raw, location.href);
+    if (u.origin !== location.origin) return null;
+    u.search = '';
+    u.hash = '';
+    if (!u.pathname.endsWith('/')) u.pathname += '/';
+    return u;
+  } catch { return null; }
+})();
 
 // ---------- helpers ----------
 function h(tag, attrs, ...kids) {
@@ -62,7 +75,7 @@ function bytesToB64(bytes) {
 }
 
 const fmtBytes = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1048576).toFixed(1)} MiB`;
-const base = () => new URL('../'.repeat(DEPTH), location.href); // mount point of the echo server (above the UI prefix)
+const base = () => new URL(SEND_BASE ? SEND_BASE.href : '../'.repeat(DEPTH), location.href);
 const b64bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 const bodyBytes = (r) => r.body_base64 ? b64bytes(r.body_base64) : new TextEncoder().encode(r.body || '');
 // Request target exactly as received (raw path + query). r.url is scheme://host + target; slicing avoids
@@ -116,11 +129,32 @@ function curlOf(r) {
   const skip = new Set(['content-length', 'host', 'connection', 'accept-encoding']);
   const f = full(r);
   const star = f === '*';
-  const mountPath = base().pathname.replace(/\/$/, '');
-  const target = star
-    ? `${r.scheme}://${r.host || location.host}${mountPath}/`
-    : (f.startsWith('/') ? `${r.scheme}://${r.host || location.host}${mountPath}${f}` : r.url);
+  const b = base();
+  const mountPath = b.pathname.replace(/\/$/, '');
+  const origin = SEND_BASE ? b.origin : `${r.scheme}://${r.host || location.host}`;
+  let target;
+  let pathAsIs = false;
+  if (star) {
+    target = `${origin}${mountPath}/`;
+  } else if (f.startsWith('/')) {
+    const rawPath = f.split('?')[0].split('#')[0];
+    if (safePathSegs(rawPath)) {
+      target = `${origin}${mountPath}${f}`;
+    } else if (SEND_BASE) {
+      // Normalize dot-segments relative to origin root before prefixing mountPath so
+      // curl (and any normalizing proxy) stays strictly inside the configured send mount.
+      const u = new URL(f, b.origin);
+      const cleanPath = u.pathname.replace(/%(2f|5c)/gi, '%25$1');
+      target = `${origin}${mountPath}${cleanPath}${u.search}${u.hash}`;
+    } else {
+      target = `${origin}${mountPath}${f}`;
+      pathAsIs = true;
+    }
+  } else {
+    target = SEND_BASE ? `${origin}${mountPath}/` : r.url;
+  }
   const parts = ['curl'];
+  if (pathAsIs) parts.push('--path-as-is');
   if (/[\[\]{}]/.test(target)) parts.push('-g');
   if (r.method === 'HEAD') parts.push('-I');
   else if (r.method !== 'GET' || star || r.body || r.body_base64) parts.push('-X', shQuote(r.method));
@@ -543,7 +577,10 @@ async function replay() {
   const segs = safePathSegs(target.pathname);
   const mountSegs = safePathSegs(mountPath);
   const uiSegs = safePathSegs(new URL('./', location.href).pathname);
-  if (!target.pathname.startsWith(mountPath) || !segs || !mountSegs || !uiSegs || !hasPrefixSegs(segs, mountSegs) || hasPrefixSegs(segs, uiSegs)) {
+  const hitsUI = !uiSegs || (uiSegs.length > 0
+    ? hasPrefixSegs(segs || [], uiSegs)
+    : (!segs || segs.length === 0 || segs[0] === 'assets' || segs[0] === 'api'));
+  if (!target.pathname.startsWith(mountPath) || !segs || !mountSegs || !hasPrefixSegs(segs, mountSegs) || hitsUI) {
     toast('Replay refused: path leaves the echo server', true); return;
   }
   init.redirect = 'manual'; // a redirect would lead to a target this check never saw

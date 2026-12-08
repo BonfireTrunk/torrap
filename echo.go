@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -35,7 +36,7 @@ type controls struct {
 	raw    bool
 }
 
-func parseControls(r *http.Request, q map[string][]string) (c controls, err error) {
+func parseControls(r *http.Request, q map[string][]string, maxDelay time.Duration) (c controls, err error) {
 	qv := url.Values(q)
 	c.status = http.StatusOK
 	if v := knob(r, qv, "_status", "X-Torrap-Status"); v != "" {
@@ -52,7 +53,7 @@ func parseControls(r *http.Request, q map[string][]string) (c controls, err erro
 		if e != nil || d < 0 {
 			return c, fmt.Errorf("invalid delay %q: want a non-negative Go duration such as 250ms or 2s", v)
 		}
-		c.delay = min(d, MaxDelay)
+		c.delay = min(d, maxDelay)
 	}
 	if v := knob(r, qv, "_raw", "X-Torrap-Raw"); v != "" {
 		b, e := strconv.ParseBool(v)
@@ -62,6 +63,19 @@ func parseControls(r *http.Request, q map[string][]string) (c controls, err erro
 		c.raw = b
 	}
 	return c, nil
+}
+
+// isUnsafeRawContentType reports whether ct is unparsable or names a browser
+// inline active-document media type (HTML, XHTML, SVG, XML, PDF, XSL, or
+// multipart/x-mixed-replace).
+func isUnsafeRawContentType(ct string) bool {
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return true
+	}
+	return mt == "text/html" || mt == "text/xml" || mt == "application/xml" ||
+		strings.HasSuffix(mt, "+xml") || mt == "application/pdf" || mt == "text/pdf" ||
+		mt == "text/xsl" || mt == "multipart/x-mixed-replace"
 }
 
 // statusWriter records status and bytes written for logging.
@@ -128,7 +142,7 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 
-	c, err := parseControls(r, req.Query)
+	c, err := parseControls(r, req.Query, t.maxDelay)
 	if err != nil {
 		armWrite()
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -158,15 +172,24 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 		// Echoed bytes are attacker-controlled: sandbox them so they can
 		// never script against the UI's origin.
 		h.Set("Content-Security-Policy", "sandbox")
-		if ct := r.Header.Get("Content-Type"); ct != "" {
-			h.Set("Content-Type", ct)
-		} else {
+		ct := r.Header.Get("Content-Type")
+		switch {
+		case ct == "":
 			h.Set("Content-Type", "application/octet-stream")
+		case t.disableRawHTML && isUnsafeRawContentType(ct):
+			h.Set("Content-Type", "text/plain; charset=utf-8")
+			h.Set("Content-Disposition", "attachment")
+		default:
+			h.Set("Content-Type", ct)
 		}
 		writeBody(w, r, c.status, body)
 		return
 	}
-	writeJSON(w, r, c.status, req)
+	out := *req
+	if out.isJSON {
+		out.JSON = json.RawMessage(body)
+	}
+	writeJSON(w, r, c.status, &out)
 }
 
 // safeToIndentJSON reports whether pretty-printing raw with two-space
