@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 )
 
 // Default option values.
@@ -22,6 +23,31 @@ const (
 	DefaultMaxBodyBytes = 1 << 20
 	DefaultHistory      = 500
 )
+
+// Limits configures per-instance resource and response caps on a [Torrap].
+// Its zero value selects the package defaults ([DefaultMaxBodyBytes],
+// [DefaultHistory], [MaxDelay], raw HTML allowed, unlimited streams).
+type Limits struct {
+	// MaxBodyBytes caps how much of a request body is captured and echoed.
+	// <= 0 selects [DefaultMaxBodyBytes] (1 MiB).
+	MaxBodyBytes int64
+	// History is the size of the captured-request ring buffer. 0 selects
+	// [DefaultHistory] (500); a negative value disables history (reported as
+	// -1 by [Torrap.Limits]).
+	History int
+	// MaxDelay caps the _delay / X-Torrap-Delay response knob. 0 selects
+	// [MaxDelay] (30s); a negative value disables delays (reported as -1 by
+	// [Torrap.Limits]).
+	MaxDelay time.Duration
+	// MaxStreams caps concurrent SSE (/api/stream) connections. <= 0 means
+	// unlimited.
+	MaxStreams int
+	// DisableRawHTML forces _raw responses whose Content-Type could render
+	// active document content (HTML, XHTML, SVG, XML, PDF, XSL,
+	// multipart/x-mixed-replace, or unparsable media types) to be served as
+	// text/plain; charset=utf-8 with Content-Disposition: attachment.
+	DisableRawHTML bool
+}
 
 // Options configures a [Torrap]. The zero value is ready to use.
 //
@@ -35,31 +61,39 @@ type Options struct {
 	// of letters, digits and -._~!$&'()*+,;=:@ only; [New] panics otherwise.
 	// Use DisableUI to turn the UI and API off.
 	UIPrefix string
-	// DisableUI disables the web UI and the JSON/SSE API entirely.
+	// DisableUI disables the web UI and the JSON/SSE API on [Torrap.ServeHTTP].
 	DisableUI bool
-	// MaxBodyBytes caps how much of a request body is captured and echoed.
-	// Default 1 MiB. Bytes beyond the cap are discarded and the request is
-	// flagged body_truncated.
+	// SendURL, when non-empty, is injected into the UI's <meta name="torrap-send">
+	// tag so sample curl commands, Copy as curl, and Replay target a separate
+	// capture URL (for example "../../b/{id}/") instead of climbing UIPrefix.
+	SendURL string
+	// MaxBodyBytes caps how much of a request body is captured and echoed when
+	// Limits.MaxBodyBytes is <= 0. Default 1 MiB. Bytes beyond the cap are
+	// discarded and the request is flagged body_truncated.
 	MaxBodyBytes int64
-	// History is the size of the captured-request ring buffer. 0 selects the
-	// default (500); a negative value disables history (live streaming still
-	// works).
+	// History is the size of the captured-request ring buffer when
+	// Limits.History is 0. 0 selects the default (500); a negative value
+	// disables history (live streaming still works).
 	History int
+	// Limits configures per-instance resource and response caps.
+	Limits Limits
 	// Logger receives one line per echoed request. nil means slog.Default().
 	Logger *slog.Logger
 }
 
 // Torrap captures and echoes HTTP requests. Create one with [New].
 type Torrap struct {
-	prefix string
-	ui     bool
-	max    int64
-	log    *slog.Logger
+	prefix         string
+	sendURL        string
+	max            int64
+	maxDelay       time.Duration
+	maxStreams     int
+	log            *slog.Logger
+	ui             bool
+	disableRawHTML bool
 
 	store *store
 	hub   *hub
-
-	uiHandler http.Handler
 }
 
 // New returns a ready-to-use Torrap. It panics if opts.UIPrefix is invalid
@@ -69,26 +103,48 @@ func New(opts Options) *Torrap {
 	if err != nil {
 		panic("torrap: " + err.Error())
 	}
+	maxBody := opts.Limits.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = opts.MaxBodyBytes
+	}
+	if maxBody <= 0 {
+		maxBody = DefaultMaxBodyBytes
+	}
+	history := opts.Limits.History
+	if history == 0 {
+		history = opts.History
+	}
+	switch {
+	case history == 0:
+		history = DefaultHistory
+	case history < 0:
+		history = -1
+	}
+	maxDelay := opts.Limits.MaxDelay
+	switch {
+	case maxDelay == 0:
+		maxDelay = MaxDelay
+	case maxDelay < 0:
+		maxDelay = -1
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	t := &Torrap{
-		prefix: prefix,
-		ui:     !opts.DisableUI,
-		max:    opts.MaxBodyBytes,
-		log:    opts.Logger,
-		hub:    newHub(),
+		prefix:         prefix,
+		sendURL:        opts.SendURL,
+		max:            maxBody,
+		maxDelay:       maxDelay,
+		maxStreams:     max(0, opts.Limits.MaxStreams),
+		log:            logger,
+		ui:             !opts.DisableUI,
+		disableRawHTML: opts.Limits.DisableRawHTML,
+		store:          newStore(history),
+		hub:            newHub(),
 	}
-	if t.max <= 0 {
-		t.max = DefaultMaxBodyBytes
-	}
-	if t.log == nil {
-		t.log = slog.Default()
-	}
-	n := opts.History
-	if n == 0 {
-		n = DefaultHistory
-	}
-	t.store = newStore(n)
 	if t.ui {
-		t.uiHandler = t.newUIMux()
+		loadUIAssets()
 	}
 	return t
 }
@@ -115,25 +171,22 @@ func normalizePrefix(p string) (string, error) {
 // ServeHTTP implements [http.Handler].
 func (t *Torrap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if t.ui {
-		// Require both raw and cleaned paths to stay under t.prefix so
-		// dot-segment paths cannot trigger ServeMux redirects out of the
-		// mount point or reach the UI API from outside the prefix.
-		if p := r.URL.Path; p == t.prefix || strings.HasPrefix(p, t.prefix+"/") {
-			if clean := path.Clean(p); clean == t.prefix || strings.HasPrefix(clean, t.prefix+"/") {
-				// Canonicalize redundant slashes or dot segments in-place so
-				// ServeMux does not emit an absolute 307 that drops an outer
-				// http.StripPrefix mount.
-				if p != clean && !(clean == t.prefix && p == t.prefix+"/") {
-					r2 := r.Clone(r.Context())
-					canon := clean
-					if strings.HasSuffix(p, "/") && canon != "/" {
-						canon += "/"
-					}
-					r2.URL.Path = canon
-					r2.URL.RawPath = ""
-					r = r2
+		// Route on the escaped path and reject any parent segment that crosses
+		// above t.prefix so dot-segments and %2F cannot escape the mount or
+		// cross route boundaries.
+		esc := r.URL.EscapedPath()
+		if esc == t.prefix {
+			t.serveUI(w, r, "", strings.Count(t.prefix, "/"), bareTarget(path.Base(t.prefix)))
+			return
+		}
+		if strings.HasPrefix(esc, t.prefix+"/") {
+			rem := strings.TrimPrefix(esc, t.prefix)
+			if rel, ok := cleanUIRelPath(rem); ok {
+				if rel == "/" && !strings.HasSuffix(esc, "/") {
+					t.serveUI(w, r, "", strings.Count(t.prefix, "/"), dotRedirectTarget(rem))
+					return
 				}
-				t.uiHandler.ServeHTTP(w, r)
+				t.serveUI(w, r, rel, strings.Count(t.prefix, "/"), "")
 				return
 			}
 		}
@@ -141,10 +194,46 @@ func (t *Torrap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t.echo(w, r)
 }
 
+type captureHandler struct {
+	t *Torrap
+}
+
+func (h captureHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.t.echo(w, r)
+}
+
+// CaptureHandler returns an [http.Handler] that captures and echoes every
+// request, including paths under [Torrap.UIPrefix].
+func (t *Torrap) CaptureHandler() http.Handler {
+	return captureHandler{t: t}
+}
+
+// UIHandler returns an [http.Handler] that serves the web UI and JSON/SSE API
+// rooted at "/". It is intended to be mounted under a prefix with
+// [http.StripPrefix] and serves the UI even when [Options.DisableUI] disables
+// it on [Torrap.ServeHTTP].
+func (t *Torrap) UIHandler() http.Handler {
+	loadUIAssets()
+	return uiHandler{t: t}
+}
+
 // UIPrefix returns the normalised path prefix of the UI and API, such as
 // "/_torrap", relative to where t is mounted. It is reported even when the
 // UI is disabled.
 func (t *Torrap) UIPrefix() string { return t.prefix }
+
+// Limits returns the resolved resource and response limits active on t.
+// Passing the result back into [New] via [Options.Limits] reproduces the same
+// effective limits.
+func (t *Torrap) Limits() Limits {
+	return Limits{
+		MaxBodyBytes:   t.max,
+		History:        t.store.size,
+		MaxDelay:       t.maxDelay,
+		MaxStreams:     t.maxStreams,
+		DisableRawHTML: t.disableRawHTML,
+	}
+}
 
 // Requests returns a snapshot of captured requests, newest first. The result
 // is a deep copy and may be modified freely.

@@ -49,6 +49,9 @@ type Request struct {
 	Form           *Form           `json:"form,omitempty"`
 	JSON           json.RawMessage `json:"json,omitempty"`
 	TLS            *TLSInfo        `json:"tls"`
+
+	seq    uint64
+	isJSON bool
 }
 
 // Form holds parsed urlencoded or multipart form data.
@@ -238,7 +241,9 @@ func (req *Request) parseStructured(contentType string, body []byte) {
 	switch {
 	case mt == "application/json" || strings.HasSuffix(mt, "+json"):
 		if !req.BodyTruncated && !req.BodyIncomplete && json.Valid(body) {
-			req.JSON = json.RawMessage(bytes.Clone(body))
+			// Retain only the flag at rest; Body (or BodyBase64) already holds
+			// the payload, avoiding storing a second copy in the ring buffer.
+			req.isJSON = true
 		}
 	case mt == "application/x-www-form-urlencoded":
 		// Keep whatever parsed: one malformed pair should not hide the rest.
@@ -281,11 +286,31 @@ func parseMultipart(body []byte, boundary string) *Form {
 	return f
 }
 
+// withJSON materializes JSON from the stored body representation on a value copy.
+func (r Request) withJSON() Request {
+	if r.isJSON && len(r.JSON) == 0 {
+		if r.Body != "" {
+			r.JSON = json.RawMessage(r.Body)
+		} else if r.BodyBase64 != "" {
+			// json.Valid accepts raw non-UTF-8 bytes inside JSON string literals,
+			// in which case fillBody stored the payload in BodyBase64.
+			if b, err := base64.StdEncoding.DecodeString(r.BodyBase64); err == nil {
+				r.JSON = json.RawMessage(b)
+			}
+		}
+	}
+	return r
+}
+
 // clone returns a deep copy of r, so callers may modify it freely.
 func (r Request) clone() Request {
 	r.Query = cloneValues(r.Query)
 	r.Headers = cloneValues(r.Headers)
-	r.JSON = bytes.Clone(r.JSON)
+	if len(r.JSON) > 0 {
+		r.JSON = bytes.Clone(r.JSON)
+	} else if r.isJSON {
+		r = r.withJSON()
+	}
 	if r.Form != nil {
 		f := Form{Fields: cloneValues(r.Form.Fields), Files: slices.Clone(r.Form.Files)}
 		r.Form = &f
