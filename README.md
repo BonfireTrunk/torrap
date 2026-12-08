@@ -112,7 +112,8 @@ Everything under the UI prefix (default `/_torrap`) is **not** captured.
 | `GET {prefix}/api/stream` | Server-Sent Events: `event: request` per new capture, `event: clear` with data `{"seq":N}`, heartbeat comment every 15s. Each event's `id:` is its sequence number. A client that falls 64 events behind is disconnected so it can reconnect and reload the list. |
 
 API calls from another origin get `403`: Go's `http.CrossOriginProtection`
-checks every API method, reads included, except top-level navigations. Behind a
+checks every API method, reads included, except top-level page navigations
+(not frame loads). Behind a
 proxy that rewrites `Host`, serve the UI over HTTPS (or on localhost): browsers
 then send `Sec-Fetch-Site`, and over plain HTTP the `Origin`/`Host` fallback
 blocks Clear.
@@ -150,8 +151,10 @@ one line per echoed request). `UIPrefix` may have several segments
 (`/debug/echo`) of letters, digits and ``-._~!$&'()*+,;=:@``; `New` panics on
 anything else. `t.UIPrefix()` returns the normalised prefix. If you serve `torrap` behind a server with a
 `WriteTimeout`, the SSE endpoint and echo responses set their own write
-deadlines via `http.ResponseController`: an echo response gets 30s once the body
-is read and any `_delay` has passed. Setting `DisableGeneralOptionsHandler: true` on
+deadlines via `http.ResponseController`. An echo request is not bound by it while
+its body is read (`ReadTimeout` bounds that) or during `_delay`; its response
+gets 30s to be written. This also holds over HTTP/2, where a `WriteTimeout`
+would otherwise reset the stream. Setting `DisableGeneralOptionsHandler: true` on
 `http.Server` lets embedded servers capture `OPTIONS *` requests.
 
 Memory: each history entry can hold up to about twice `MaxBodyBytes` (the body

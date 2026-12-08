@@ -17,9 +17,9 @@ import (
 // MaxDelay is the largest delay a client may request.
 const MaxDelay = 30 * time.Second
 
-// echoWriteTimeout bounds writing an echo response, counted from when the body has been read and
-// any delay has passed.
-const echoWriteTimeout = 30 * time.Second
+// echoWriteTimeout bounds writing an echo response, counted from when the response is about to be
+// written.
+var echoWriteTimeout = 30 * time.Second
 
 // knob returns the control value from the parsed query (preferred) or header.
 func knob(r *http.Request, q url.Values, query, header string) string {
@@ -102,6 +102,13 @@ func logTarget(r *http.Request) string {
 func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	w := &statusWriter{ResponseWriter: rw}
+	// A server WriteTimeout runs from the end of the request headers; over HTTP/2 it resets the
+	// stream when it fires, even mid-upload or during _delay. It is lifted here, so ReadTimeout
+	// alone bounds the upload, and each response write gets its own budget from armWrite.
+	// Writers without deadline support (some embedding setups) ignore both.
+	rc := http.NewResponseController(rw)
+	_ = rc.SetWriteDeadline(time.Time{})
+	armWrite := func() { _ = rc.SetWriteDeadline(time.Now().Add(echoWriteTimeout)) }
 	req, body := capture(r, t.max)
 	t.store.add(req, t.hub)
 	defer func() {
@@ -121,15 +128,9 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 
-	// A server WriteTimeout counts from the end of the request headers, so a slow body (plus
-	// _delay) could use it up before the response starts. The response gets its own budget.
-	// Writers without deadline support (some embedding setups) ignore it.
-	rc := http.NewResponseController(rw)
-	armWrite := func() { _ = rc.SetWriteDeadline(time.Now().Add(echoWriteTimeout)) }
-	armWrite()
-
 	c, err := parseControls(r, req.Query)
 	if err != nil {
+		armWrite()
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -142,7 +143,7 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	armWrite() // the budget restarts after the delay
+	armWrite()
 
 	if c.status < 200 {
 		// Informational; the final response follows. HTTP/1.0 clients do

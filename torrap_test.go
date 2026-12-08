@@ -214,31 +214,65 @@ func TestLogTarget(t *testing.T) {
 	}
 }
 
-func TestSlowBodyAndDelayOutlastServerWriteTimeout(t *testing.T) {
+// startEcho starts a torrap test server over HTTP/1.1 or, with h2, over HTTP/2 with TLS.
+func startEcho(t *testing.T, h2 bool, writeTimeout time.Duration) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewUnstartedServer(New(Options{Logger: slog.New(slog.DiscardHandler)}))
-	srv.Config.WriteTimeout = 300 * time.Millisecond
-	srv.Start()
+	srv.Config.WriteTimeout = writeTimeout
+	if h2 {
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+	} else {
+		srv.Start()
+	}
 	t.Cleanup(srv.Close)
+	return srv
+}
 
-	pr, pw := io.Pipe()
-	go func() {
-		time.Sleep(400 * time.Millisecond) // body arrives after the server WriteTimeout has passed
-		_, _ = pw.Write([]byte("late"))
-		_ = pw.Close()
-	}()
-	req, err := http.NewRequest("POST", srv.URL+"/slow?_delay=100ms", pr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.ContentLength = 4
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatalf("response lost: %v", err)
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != http.StatusOK || decode(t, b).Body != "late" {
-		t.Errorf("status=%d err=%v body=%s", resp.StatusCode, err, b)
+func TestEchoDeadlines(t *testing.T) {
+	for _, p := range []struct {
+		name  string
+		h2    bool
+		major int
+	}{{"HTTP/1.1", false, 1}, {"HTTP/2", true, 2}} {
+		t.Run(p.name+" slow body and delay outlast server WriteTimeout", func(t *testing.T) {
+			srv := startEcho(t, p.h2, 300*time.Millisecond)
+			pr, pw := io.Pipe()
+			go func() {
+				time.Sleep(400 * time.Millisecond) // body arrives after the server WriteTimeout has passed
+				_, _ = pw.Write([]byte("late"))
+				_ = pw.Close()
+			}()
+			req, err := http.NewRequest("POST", srv.URL+"/slow?_delay=100ms", pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = 4
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("response lost: %v", err)
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK || resp.ProtoMajor != p.major || decode(t, b).Body != "late" {
+				t.Errorf("proto=%s status=%d err=%v body=%s", resp.Proto, resp.StatusCode, err, b)
+			}
+		})
+		// Over HTTP/2 a write budget armed before the delay would reset the stream mid-delay.
+		t.Run(p.name+" delay longer than the response budget", func(t *testing.T) {
+			orig := echoWriteTimeout
+			echoWriteTimeout = 200 * time.Millisecond // the delay below is longer than the write budget
+			t.Cleanup(func() { echoWriteTimeout = orig })
+			srv := startEcho(t, p.h2, 0)
+			resp, err := srv.Client().Get(srv.URL + "/d?_delay=300ms")
+			if err != nil {
+				t.Fatalf("response lost: %v", err)
+			}
+			defer resp.Body.Close()
+			if _, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != http.StatusOK {
+				t.Errorf("proto=%s status=%d err=%v", resp.Proto, resp.StatusCode, err)
+			}
+		})
 	}
 }
 
@@ -757,6 +791,12 @@ func TestUISecurityHeadersAndAssets(t *testing.T) {
 		t.Errorf("HEAD app.js: status=%d bodyLen=%d cl=%d", resp.StatusCode, len(b), resp.ContentLength)
 	}
 
+	seed, _ := do(t, "GET", srv.URL+"/seed-head", nil, nil)
+	resp, b = do(t, "HEAD", srv.URL+"/_torrap/api/requests/"+seed.Header.Get("X-Torrap-Id"), nil, nil)
+	if resp.StatusCode != http.StatusOK || len(b) != 0 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Errorf("HEAD api request: status=%d bodyLen=%d headers=%v", resp.StatusCode, len(b), resp.Header)
+	}
+
 	for _, p := range []string{"/_torrap/assets/", "/_torrap/assets/index.html"} {
 		resp, _ := do(t, "GET", srv.URL+p, nil, nil)
 		if resp.StatusCode != http.StatusNotFound {
@@ -782,6 +822,8 @@ func TestAPICrossOriginProtection(t *testing.T) {
 		{"delete evil origin", "DELETE", "/_torrap/api/requests", map[string]string{"Origin": "http://evil.example"}},
 		{"list cross-site cors", "GET", "/_torrap/api/requests", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"}},
 		{"stream cross-site cors", "GET", "/_torrap/api/stream", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"}},
+		{"list cross-site iframe", "GET", "/_torrap/api/requests", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}},
+		{"stream cross-site iframe", "GET", "/_torrap/api/stream", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}},
 	}
 	for _, tt := range blocked {
 		t.Run(tt.name, func(t *testing.T) {
@@ -798,6 +840,14 @@ func TestAPICrossOriginProtection(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("GET navigate: status=%d want 200", resp.StatusCode)
+	}
+	resp, _ = do(t, "GET", srv.URL+"/_torrap/api/requests", nil, map[string]string{
+		"Sec-Fetch-Site": "cross-site",
+		"Sec-Fetch-Mode": "navigate",
+		"Sec-Fetch-Dest": "document",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("GET cross-site top-level navigate: status=%d want 200", resp.StatusCode)
 	}
 
 	resp, _ = do(t, "DELETE", srv.URL+"/_torrap/api/requests", nil, map[string]string{
