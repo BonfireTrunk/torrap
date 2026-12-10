@@ -87,6 +87,27 @@ func TestSelectAndMatchOrder(t *testing.T) {
 	}
 }
 
+func TestNextDeliveryHeaderBoundsAndPreservesValidMarkers(t *testing.T) {
+	foreign := "torrap-0123456789abcdef"
+	header, forward := NextDeliveryHeader("1, " + foreign)
+	if !forward || header != foreign+","+deliveryMarker {
+		t.Fatalf("NextDeliveryHeader preserved header = %q, forward = %t", header, forward)
+	}
+	if !IsOwnDelivery(foreign + "," + deliveryMarker) {
+		t.Fatal("IsOwnDelivery did not recognize own marker in a delivery chain")
+	}
+
+	for _, value := range []string{
+		foreign + "," + foreign,
+		foreign + "," + deliveryMarker,
+		"torrap-0000000000000001,torrap-0000000000000002,torrap-0000000000000003,torrap-0000000000000004",
+	} {
+		if header, forward := NextDeliveryHeader(value); forward || header != "" {
+			t.Fatalf("NextDeliveryHeader(%q) = %q, %t; want no forwarding", value, header, forward)
+		}
+	}
+}
+
 func TestIndexRejectsTraversalAndInvalidScript(t *testing.T) {
 	dir := t.TempDir()
 	for name, index := range map[string]string{
