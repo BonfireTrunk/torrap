@@ -33,6 +33,7 @@ const (
 	maxInputBytes   = 2 << 20
 	maxOutputBytes  = 1 << 20
 	transformWindow = 2 * time.Second
+	maxDeliveryHops = 4
 )
 
 var (
@@ -78,10 +79,63 @@ type Engine struct {
 	closed bool
 }
 
-// IsOwnDelivery reports whether value was set by this Torrap process on a
-// transform delivery. It is intended only to prevent delivery loops.
+// IsOwnDelivery reports whether any marker in value was added by this Torrap
+// process. It is intended only to prevent delivery loops.
 func IsOwnDelivery(value string) bool {
-	return value != "" && subtle.ConstantTimeCompare([]byte(value), []byte(deliveryMarker)) == 1
+	for _, marker := range deliveryMarkers(value) {
+		if subtle.ConstantTimeCompare([]byte(marker), []byte(deliveryMarker)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// NextDeliveryHeader appends this process's marker to valid inbound delivery
+// markers. It rejects a chain that already returned here, repeats a marker, or
+// reached the hop limit. Invalid inbound values are not propagated.
+func NextDeliveryHeader(value string) (string, bool) {
+	markers := deliveryMarkers(value)
+	if len(markers) >= maxDeliveryHops {
+		return "", false
+	}
+	seen := make(map[string]struct{}, len(markers)+1)
+	for _, marker := range markers {
+		if _, exists := seen[marker]; exists {
+			return "", false
+		}
+		seen[marker] = struct{}{}
+		if subtle.ConstantTimeCompare([]byte(marker), []byte(deliveryMarker)) == 1 {
+			return "", false
+		}
+	}
+	markers = append(markers, deliveryMarker)
+	return strings.Join(markers, ","), true
+}
+
+func deliveryMarkers(value string) []string {
+	markers := make([]string, 0, maxDeliveryHops)
+	for value := range strings.SplitSeq(value, ",") {
+		marker := strings.TrimSpace(value)
+		if validDeliveryMarker(marker) {
+			markers = append(markers, marker)
+			if len(markers) == maxDeliveryHops {
+				break
+			}
+		}
+	}
+	return markers
+}
+
+func validDeliveryMarker(marker string) bool {
+	if len(marker) != len("torrap-")+16 || !strings.HasPrefix(marker, "torrap-") {
+		return false
+	}
+	for _, r := range marker[len("torrap-"):] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Open loads transform definitions from dir. A missing directory represents an
@@ -396,6 +450,12 @@ func (e *Engine) Run(ctx context.Context, rule Rule, body []byte) ([]byte, error
 // Send transforms body, then delivers it as JSON to the rule's destination.
 // Redirects are returned to the caller instead of being followed.
 func (e *Engine) Send(ctx context.Context, rule Rule, body []byte) (int, error) {
+	return e.SendWithDeliveryHeader(ctx, rule, body, deliveryMarker)
+}
+
+// SendWithDeliveryHeader transforms body and delivers it with a prepared
+// delivery chain. The caller must derive the chain with [NextDeliveryHeader].
+func (e *Engine) SendWithDeliveryHeader(ctx context.Context, rule Rule, body []byte, deliveryHeader string) (int, error) {
 	destination, err := parseDestination(rule.Destination)
 	if err != nil {
 		return 0, err
@@ -412,7 +472,7 @@ func (e *Engine) Send(ctx context.Context, rule Rule, body []byte) (int, error) 
 		return 0, errors.New("create transform delivery")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Torrap-Delivery", deliveryMarker)
+	req.Header.Set("X-Torrap-Delivery", deliveryHeader)
 	resp, err := e.client.Do(req)
 	if err != nil {
 		return 0, errors.New("transform delivery failed")

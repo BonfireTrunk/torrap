@@ -34,6 +34,11 @@ docker run --rm -p 127.0.0.1:8080:8080 -v torrap-rules:/transforms torrap
 The image includes Bun, runs as UID 65532 and exposes port 8080. The volume keeps transform definitions across container replacements. Tagged
 releases are also published to `ghcr.io/bonfiretrunk/torrap`.
 
+For transform editing through a published Docker port, add
+`-e TORRAP_SHOW_MANAGEMENT_URL=true`. Torrap then prints a one-time management
+URL for that process. Run that command only in a terminal or log destination that is restricted
+to the people permitted to author transforms.
+
 ## Flags
 
 Every flag has an environment-variable fallback; flags win. An environment value
@@ -49,6 +54,7 @@ even when a flag sets the same option.
 | `-no-ui`        | `TORRAP_NO_UI`     | `false`     | Disable the UI and API |
 | `-quiet`        | `TORRAP_QUIET`     | `false`     | Do not log requests. Log lines hold the path only, never the query string. |
 | `-log-format`   | `TORRAP_LOG_FORMAT`| `text`      | `text` or `json` |
+| `-show-management-url` | `TORRAP_SHOW_MANAGEMENT_URL` | `false` | Print the local transform-management URL. |
 | `-version`      |                    |             | Print the version and exit |
 
 The server shuts down gracefully on SIGINT/SIGTERM.
@@ -73,6 +79,11 @@ The first active rule matching the method and escaped URL path wins. Use
 `*` for all methods and anchors such as `^/orders/[^/]+$` for a whole-path
 regular expression. The query string does not participate in matching.
 
+Torrap reserves `X-Torrap-Delivery` to track a webhook through up to four
+Torrap instances. A returning or full chain stops automatic forwarding. The
+request is still captured and echoed. A sender can supply this header to
+suppress forwarding, so use the delivery results to verify what was sent.
+
 The runtime is the `bun` executable on PATH (included in the Docker image).
 Treat scripts as programs you trust with the permissions of the Torrap process.
 Preview executes the script. Only Send once and automatic delivery ask Torrap to
@@ -86,11 +97,12 @@ too. Bun is optional for capturing requests.
 | `TORRAP_TRANSFORMS_DIR` | `./transforms` (Docker: `/transforms`) | Directory for this local workspace. |
 
 The boolean settings accept only literal `true` or `false`. Management works
-directly on localhost. For a container port mapping, open the private management
-link printed at startup. Treat that link and the startup log as credentials.
-Publish the Docker port on host loopback for local use. For a shared deployment
-use the hosted mode below. A reverse proxy forwarding external requests as
-localhost is outside the local editor's trust boundary.
+directly on localhost. Torrap does not print management URLs by default. For a
+container port mapping, set `TORRAP_SHOW_MANAGEMENT_URL=true` and copy the
+printed URL only from a restricted terminal. Treat it as a credential. Publish
+the Docker port on host loopback for local use. For a shared deployment use the
+hosted mode below. A reverse proxy forwarding external requests as localhost is
+outside the local editor's trust boundary.
 
 **Editing on disk.** A directory can be prepared in an editor or versioned with
 Git. For example, save the function above in `orders.js` alongside this
@@ -155,11 +167,12 @@ TORRAP_HOSTED_DIR=./hosted TORRAP_TRANSFORMS_ENABLED=true torrap
 ```
 
 Send webhooks to `/b/orders-dev/orders` and open the corresponding
-`/v/<management_key>/` to inspect captures and choose presets. Supply
-the capture URL to webhook senders. The view URL grants control of that
-endpoint. Use HTTPS and configure proxy access logs to omit private view
-paths. Torrap seeds each endpoint's rules from the preset directory on
-first use. Selections persist independently across restarts. Update existing
+`/v/<management_key>/` to inspect captures and choose presets. Supply the
+capture URL to webhook senders. The view URL grants control of that endpoint.
+Torrap does not print hosted view URLs, so distribute them through an
+operator-controlled channel. Use HTTPS and configure proxy access logs to omit
+private view paths. Torrap seeds each endpoint's rules from the preset directory
+on first use. Selections persist independently across restarts. Update existing
 endpoint definitions in their own directories and restart to apply changes.
 
 ## Echo control knobs

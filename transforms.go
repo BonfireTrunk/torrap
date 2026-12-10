@@ -117,7 +117,7 @@ func (t *Transforms) record(result deliveryResult) {
 	t.results = append(t.results, result)
 }
 
-func (t *Transforms) dispatch(req *Request, path string, body []byte) {
+func (t *Transforms) dispatch(req *Request, path string, body []byte, inboundDelivery string) {
 	rule, ok := t.engine.Match(req.Method, path)
 	if !ok {
 		return
@@ -125,6 +125,12 @@ func (t *Transforms) dispatch(req *Request, path string, body []byte) {
 	result := deliveryResult{ID: req.ID, Rule: rule.ID}
 	if !req.isJSON || !utf8.Valid(body) {
 		result.Error = "Skipped: a complete UTF-8 JSON body with a JSON content type is required"
+		t.record(result)
+		return
+	}
+	deliveryHeader, forward := transforms.NextDeliveryHeader(inboundDelivery)
+	if !forward {
+		result.Error = "Skipped: delivery chain returned here or reached its hop limit"
 		t.record(result)
 		return
 	}
@@ -146,7 +152,7 @@ func (t *Transforms) dispatch(req *Request, path string, body []byte) {
 	go func() {
 		defer t.workers.Done()
 		defer func() { <-t.slots }()
-		status, err := t.engine.Send(t.ctx, rule, body)
+		status, err := t.engine.SendWithDeliveryHeader(t.ctx, rule, body, deliveryHeader)
 		result.Status = status
 		if err != nil {
 			result.Error = err.Error()

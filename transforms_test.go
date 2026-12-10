@@ -139,8 +139,14 @@ func TestTransformsDispatchAndPreview(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &history); err != nil {
 			t.Fatal(err)
 		}
-		if len(history) == 2 {
-			if history[0].Status+history[1].Status != 202 {
+		if len(history) == 3 {
+			var delivered, invalidBody, reflected bool
+			for _, result := range history {
+				delivered = delivered || result.Status == http.StatusAccepted
+				invalidBody = invalidBody || result.Error == "Skipped: a complete UTF-8 JSON body with a JSON content type is required"
+				reflected = reflected || result.Error == "Skipped: delivery chain returned here or reached its hop limit"
+			}
+			if !delivered || !invalidBody || !reflected {
 				t.Fatal(history)
 			}
 			break
@@ -150,6 +156,86 @@ func TestTransformsDispatchAndPreview(t *testing.T) {
 			t.Fatal("missing delivery results")
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+}
+
+func TestTransformsStopsReflectedDeliveryChains(t *testing.T) {
+	if _, err := exec.LookPath("bun"); err != nil {
+		t.Skip("Bun is required for transform execution")
+	}
+	delivered := make(chan string, 2)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		delivered <- r.Header.Get("X-Torrap-Delivery")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer target.Close()
+
+	workspace, err := OpenTransforms(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workspace.Close()
+	rule := transforms.Rule{
+		ID:          "orders",
+		Method:      http.MethodPost,
+		Path:        "/orders",
+		Active:      true,
+		Destination: target.URL,
+		Script:      "function transform(body) { return body }",
+	}
+	if err := workspace.engine.Save(rule); err != nil {
+		t.Fatal(err)
+	}
+	app := New(Options{Transforms: workspace})
+	foreign := "torrap-0123456789abcdef"
+	managementRequest(app, http.MethodPost, "/orders", `{"id":1}`, map[string]string{
+		"Content-Type":      "application/json",
+		"X-Torrap-Delivery": foreign + ",1",
+	})
+	waitForAutomaticDeliveries(t, workspace)
+
+	var chain string
+	select {
+	case chain = <-delivered:
+		markers := strings.Split(chain, ",")
+		if len(markers) != 2 || markers[0] != foreign || !isTransformDelivery(&http.Request{Header: http.Header{"X-Torrap-Delivery": []string{chain}}}) {
+			t.Fatalf("outbound delivery chain = %q", chain)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery with a foreign marker was not forwarded")
+	}
+
+	managementRequest(app, http.MethodPost, "/orders", `{"id":2}`, map[string]string{
+		"Content-Type":      "application/json",
+		"X-Torrap-Delivery": chain,
+	})
+	managementRequest(app, http.MethodPost, "/orders", `{"id":3}`, map[string]string{
+		"Content-Type":      "application/json",
+		"X-Torrap-Delivery": "torrap-0000000000000001,torrap-0000000000000002,torrap-0000000000000003,torrap-0000000000000004",
+	})
+	waitForAutomaticDeliveries(t, workspace)
+
+	select {
+	case extra := <-delivered:
+		t.Fatalf("reflected or capped chain delivered again: %q", extra)
+	default:
+	}
+	results := managementRequest(app.UIHandler(), http.MethodGet, "/api/transforms/results", "", nil)
+	var history []deliveryResult
+	if err := json.Unmarshal(results.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	var deliveredCount, skippedCount int
+	for _, result := range history {
+		if result.Status == http.StatusAccepted {
+			deliveredCount++
+		}
+		if result.Error == "Skipped: delivery chain returned here or reached its hop limit" {
+			skippedCount++
+		}
+	}
+	if len(history) != 3 || deliveredCount != 1 || skippedCount != 2 {
+		t.Fatalf("delivery chain history = %+v", history)
 	}
 }
 

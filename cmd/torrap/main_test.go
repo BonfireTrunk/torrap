@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -148,6 +150,35 @@ func TestLoadTransformSettingsHostedDefaults(t *testing.T) {
 	}
 }
 
+func TestPrintStartupSuppressesManagementCapabilities(t *testing.T) {
+	const (
+		address = "localhost:8080"
+		token   = "local-management-token"
+		key     = "hosted-management-key"
+	)
+	t.Run("local default", func(t *testing.T) {
+		var output bytes.Buffer
+		printStartup(&output, "0.1.0", address, transformSettings{}, false, "/_torrap", token, nil, false)
+		if got := output.String(); strings.Contains(got, token) || strings.Contains(got, "Manage:") {
+			t.Fatalf("startup output leaked local management capability: %q", got)
+		}
+	})
+	t.Run("local opt-in", func(t *testing.T) {
+		var output bytes.Buffer
+		printStartup(&output, "0.1.0", address, transformSettings{}, false, "/_torrap", token, nil, true)
+		if got := output.String(); !strings.Contains(got, "Manage: http://localhost:8080/_torrap/#manage="+token) {
+			t.Fatalf("startup output omitted requested local management URL: %q", got)
+		}
+	})
+	t.Run("hosted", func(t *testing.T) {
+		var output bytes.Buffer
+		printStartup(&output, "0.1.0", address, transformSettings{hosted: true}, false, "", key, []string{"/b/orders/"}, true)
+		if got := output.String(); strings.Contains(got, key) || strings.Contains(got, "Manage:") || !strings.Contains(got, "Capture: http://localhost:8080/b/orders/") {
+			t.Fatalf("hosted startup output included a management capability or omitted capture path: %q", got)
+		}
+	})
+}
+
 func TestEnvInt(t *testing.T) {
 	tests := []struct {
 		val     string
@@ -169,6 +200,15 @@ func TestRunRejectsInvalidEnv(t *testing.T) {
 	t.Setenv("TORRAP_NO_UI", "yes")
 	if err := run([]string{"-version"}); err == nil {
 		t.Fatal("run accepted TORRAP_NO_UI=yes; want an error")
+	}
+}
+
+func TestRunRejectsHostedManagementURL(t *testing.T) {
+	t.Setenv("TORRAP_HOSTED_DIR", t.TempDir())
+	t.Setenv("TORRAP_TRANSFORMS_ENABLED", "false")
+	t.Setenv("TORRAP_TRANSFORMS_EDITABLE", "false")
+	if err := run([]string{"-show-management-url", "-version"}); err == nil {
+		t.Fatal("run accepted a management URL request in hosted mode")
 	}
 }
 
