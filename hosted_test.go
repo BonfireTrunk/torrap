@@ -3,6 +3,7 @@
 package torrap
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestHostedTransformsEndpointIsolation(t *testing.T) {
@@ -42,11 +42,22 @@ func TestHostedTransformsEndpointIsolation(t *testing.T) {
 	if betaResult.Code != http.StatusOK {
 		t.Fatalf("beta capture status = %d", betaResult.Code)
 	}
-	if got := len(hosted.byID["alpha"].torrap.Requests()); got != 1 {
-		t.Fatalf("alpha captures = %d, want 1", got)
-	}
-	if got := len(hosted.byID["beta"].torrap.Requests()); got != 1 {
-		t.Fatalf("beta captures = %d, want 1", got)
+	for _, endpoint := range []struct{ key, body, foreignID string }{
+		{alphaKey, `{"id":"a"}`, betaResult.Header().Get("X-Torrap-Id")},
+		{betaKey, `{"id":"b"}`, alphaResult.Header().Get("X-Torrap-Id")},
+	} {
+		api := "/v/" + endpoint.key + "/api/requests"
+		list := managementRequest(hosted, "GET", api, "", nil)
+		var captures []Request
+		if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &captures) != nil || len(captures) != 1 || captures[0].Body != endpoint.body {
+			t.Fatalf("unexpected private capture list: HTTP %d %s", list.Code, list.Body)
+		}
+		if endpoint.foreignID == "" {
+			t.Fatal("capture missing its request ID")
+		}
+		if got := managementRequest(hosted, "GET", api+"/"+endpoint.foreignID, "", nil); got.Code != http.StatusNotFound {
+			t.Fatalf("lookup of another endpoint's capture returned HTTP %d", got.Code)
+		}
 	}
 
 	wrongKey := httptest.NewRequest(http.MethodGet, "http://example.test/v/abcdefghijklmnopqrstuvwxyz999999/", nil)
@@ -154,12 +165,19 @@ func TestHostedPresetSelectionIsIndependentAndPersistent(t *testing.T) {
 	if selectionResult.Code != http.StatusNoContent {
 		t.Fatalf("selection status = %d: %s", selectionResult.Code, selectionResult.Body)
 	}
-	if _, active := hosted.byID["alpha"].transforms.engine.Match(http.MethodPost, "/orders"); !active {
-		t.Fatal("alpha transform did not become active")
+	checkSelection := func(handler http.Handler, key string, want bool) {
+		t.Helper()
+		list := managementRequest(handler, "GET", "/v/"+key+"/api/transforms", "", nil)
+		var rules []struct {
+			ID     string
+			Active bool
+		}
+		if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &rules) != nil || len(rules) != 1 || rules[0].ID != "deliver" || rules[0].Active != want {
+			t.Fatalf("want deliver active=%t, got HTTP %d %s", want, list.Code, list.Body)
+		}
 	}
-	if _, active := hosted.byID["beta"].transforms.engine.Match(http.MethodPost, "/orders"); active {
-		t.Fatal("beta inherited alpha transform selection")
-	}
+	checkSelection(hosted, alphaKey, true)
+	checkSelection(hosted, betaKey, false)
 	view := httptest.NewRecorder()
 	hosted.ServeHTTP(view, httptest.NewRequest(http.MethodGet, "http://example.test/v/"+alphaKey+"/", nil))
 	if view.Code != http.StatusOK || !strings.Contains(view.Body.String(), `name="torrap-send" content="../../b/alpha/"`) {
@@ -178,18 +196,12 @@ func TestHostedPresetSelectionIsIndependentAndPersistent(t *testing.T) {
 			t.Fatalf("%s capture status = %d", endpoint, w.Code)
 		}
 	}
-	select {
-	case body := <-delivered:
-		if body != `{"endpoint":"alpha","changed":true}` {
-			t.Fatalf("transformed webhook body = %s", body)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("alpha transform did not deliver")
+	waitForAutomaticDeliveries(t, hosted.byID["alpha"].transforms, hosted.byID["beta"].transforms)
+	if len(delivered) != 1 {
+		t.Fatalf("received %d webhooks, want exactly one", len(delivered))
 	}
-	select {
-	case body := <-delivered:
-		t.Fatalf("inactive beta transform delivered %s", body)
-	case <-time.After(200 * time.Millisecond):
+	if body := <-delivered; body != `{"endpoint":"alpha","changed":true}` {
+		t.Fatalf("unexpected webhook body %s", body)
 	}
 	hosted.Close()
 
@@ -198,12 +210,8 @@ func TestHostedPresetSelectionIsIndependentAndPersistent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	if _, active := restarted.byID["alpha"].transforms.engine.Match(http.MethodPost, "/orders"); !active {
-		t.Fatal("alpha selection did not persist across restart")
-	}
-	if _, active := restarted.byID["beta"].transforms.engine.Match(http.MethodPost, "/orders"); active {
-		t.Fatal("beta selection changed across restart")
-	}
+	checkSelection(restarted, alphaKey, true)
+	checkSelection(restarted, betaKey, false)
 }
 
 func TestHostedManagementRejectsPathEscape(t *testing.T) {

@@ -152,3 +152,173 @@ func TestTransformsDispatchAndPreview(t *testing.T) {
 		}
 	}
 }
+
+func TestTransformsAPIEditLifecyclePersists(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "rules")
+	workspace, err := OpenTransforms(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(Options{Transforms: workspace}).UIHandler()
+
+	created := `{"id":"orders","method":"POST","path":"/orders","script":"function transform(body){return {version:1}}","destination":"http://127.0.0.1:9000/orders","active":false}`
+	if response := managementRequest(h, http.MethodPost, "/api/transforms", created, nil); response.Code != http.StatusNoContent {
+		t.Fatalf("create status = %d: %s", response.Code, response.Body)
+	}
+	conflicting := `{"id":"orders","method":"POST","path":"/overwritten","script":"function transform(body){return {version:99}}","destination":"http://127.0.0.1:9000/overwritten","active":true}`
+	if response := managementRequest(h, http.MethodPost, "/api/transforms", conflicting, nil); response.Code != http.StatusConflict {
+		t.Fatalf("duplicate create status = %d: %s", response.Code, response.Body)
+	}
+	if rules := transformRules(t, h); len(rules) != 1 || rules[0].Path != "/orders" || !strings.Contains(rules[0].Script, "version:1") {
+		t.Fatalf("duplicate create changed the existing rule: %#v", rules)
+	}
+
+	updated := `{"id":"orders","method":"POST","path":"/orders/v2","script":"function transform(body){return {version:2}}","destination":"http://127.0.0.1:9000/orders","active":true}`
+	if response := managementRequest(h, http.MethodPut, "/api/transforms", updated, nil); response.Code != http.StatusNoContent {
+		t.Fatalf("update status = %d: %s", response.Code, response.Body)
+	}
+	workspace.Close()
+
+	reopened, err := OpenTransforms(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reopened.Close)
+	reopenedHandler := New(Options{Transforms: reopened}).UIHandler()
+	rules := transformRules(t, reopenedHandler)
+	if len(rules) != 1 || rules[0].ID != "orders" || rules[0].Path != "/orders/v2" || !rules[0].Active || !strings.Contains(rules[0].Script, "version:2") {
+		t.Fatalf("reopened rules = %#v", rules)
+	}
+
+	if response := managementRequest(reopenedHandler, http.MethodDelete, "/api/transforms/orders", "", nil); response.Code != http.StatusNoContent {
+		t.Fatalf("delete status = %d: %s", response.Code, response.Body)
+	}
+	if rules := transformRules(t, reopenedHandler); len(rules) != 0 {
+		t.Fatalf("rules after delete = %#v", rules)
+	}
+	reopened.Close()
+	deleted, err := OpenTransforms(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(deleted.Close)
+	if rules := transformRules(t, New(Options{Transforms: deleted}).UIHandler()); len(rules) != 0 {
+		t.Fatalf("rules after reopening deleted workspace = %#v", rules)
+	}
+}
+
+func TestTransformsAPIReadOnlyRedactsAndAllowsSelection(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "rules")
+	editable, err := OpenTransforms(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := transforms.Rule{
+		ID:          "orders",
+		Method:      http.MethodPost,
+		Path:        "/orders",
+		Script:      "function transform(body){return body}",
+		Destination: "https://private.example.test/hooks/orders",
+	}
+	if err := editable.engine.Save(rule); err != nil {
+		t.Fatal(err)
+	}
+	editable.Close()
+
+	readOnly, err := OpenTransforms(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(readOnly.Close)
+	h := New(Options{Transforms: readOnly}).UIHandler()
+	rules := transformRules(t, h)
+	if len(rules) != 1 || rules[0].Destination != "" || rules[0].Script != rule.Script {
+		t.Fatalf("read-only rules = %#v", rules)
+	}
+
+	definition := `{"id":"orders","method":"POST","path":"/orders","script":"function transform(body){return 0}","destination":"https://changed.example.test"}`
+	for _, request := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/transforms", definition},
+		{http.MethodPut, "/api/transforms", definition},
+		{http.MethodDelete, "/api/transforms/orders", ""},
+		{http.MethodPost, "/api/transforms/orders/send", `{"body":{}}`},
+	} {
+		response := managementRequest(h, request.method, request.path, request.body, nil)
+		if response.Code != http.StatusForbidden {
+			t.Errorf("%s %s status = %d: %s", request.method, request.path, response.Code, response.Body)
+		}
+	}
+	if response := managementRequest(h, http.MethodPost, "/api/transforms/orders/select", `{"active":true}`, nil); response.Code != http.StatusNoContent {
+		t.Fatalf("select status = %d: %s", response.Code, response.Body)
+	}
+	rules = transformRules(t, h)
+	if len(rules) != 1 || !rules[0].Active || rules[0].Destination != "" {
+		t.Fatalf("selected rules = %#v", rules)
+	}
+}
+
+func TestTransformsAPIManualSend(t *testing.T) {
+	if _, err := exec.LookPath("bun"); err != nil {
+		t.Skip("Bun is required for transform execution")
+	}
+	type delivery struct {
+		body      string
+		ownMarker bool
+	}
+	delivered := make(chan delivery, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		delivered <- delivery{body: string(body), ownMarker: isTransformDelivery(r)}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer target.Close()
+
+	workspace, err := OpenTransforms(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(workspace.Close)
+	rule := transforms.Rule{
+		ID:          "orders",
+		Method:      http.MethodPost,
+		Path:        "/orders",
+		Script:      "function transform(body){return {order:body.id}}",
+		Destination: target.URL,
+	}
+	if err := workspace.engine.Save(rule); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Options{Transforms: workspace}).UIHandler()
+	response := managementRequest(h, http.MethodPost, "/api/transforms/orders/send", `{"body":{"id":"manual"}}`, nil)
+	if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != `{"status":201}` {
+		t.Fatalf("send response = %d: %s", response.Code, response.Body)
+	}
+	select {
+	case got := <-delivered:
+		if got.body != `{"order":"manual"}` || !got.ownMarker {
+			t.Fatalf("manual delivery = %#v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual delivery timed out")
+	}
+}
+
+func transformRules(t *testing.T, handler http.Handler) []transforms.Rule {
+	t.Helper()
+	response := managementRequest(handler, http.MethodGet, "/api/transforms", "", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("list status = %d: %s", response.Code, response.Body)
+	}
+	var rules []transforms.Rule
+	if err := json.Unmarshal(response.Body.Bytes(), &rules); err != nil {
+		t.Fatal(err)
+	}
+	return rules
+}

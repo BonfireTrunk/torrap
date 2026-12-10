@@ -174,6 +174,70 @@ func TestSavePreservesMappedScriptUntilCombinedEdit(t *testing.T) {
 	}
 }
 
+func TestSaveFailureLeavesPreviousPersistedRuleUsable(t *testing.T) {
+	dir := t.TempDir()
+	const sourceFile = "orders/normalize.js"
+	const originalDestination = "http://example.test/hook"
+	if err := os.Mkdir(filepath.Join(dir, "orders"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(sourceFile)), []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	index := `{"rules":[{"id":"order-created","method":"POST","path":"/orders","script":"orders/normalize.js","destination":"` + originalDestination + `"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "index.json"), []byte(index), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	e, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := e.List()[0]
+	changed.Script = `function transform(body) { return {id: body.id, changed: "new"}; }`
+	changed.Destination = "http://example.test/changed"
+	indexBackup := filepath.Join(dir, "index.backup")
+	if err := os.Rename(filepath.Join(dir, "index.json"), indexBackup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "index.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Save(changed); err == nil {
+		t.Fatal("Save succeeded when index.json could not be replaced")
+	}
+	if got := e.List()[0]; got.Script != script || got.Destination != originalDestination {
+		t.Fatalf("in-memory rule changed after failed save: %#v", got)
+	}
+	if source, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(sourceFile))); err != nil || string(source) != script {
+		t.Fatalf("original source changed after failed save: %q, %v", source, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "orders"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "normalize.js" {
+		t.Fatalf("failed save left script files: %#v", entries)
+	}
+	if err := os.Remove(filepath.Join(dir, "index.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(indexBackup, filepath.Join(dir, "index.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := reopened.List(); len(got) != 1 || got[0].Script != script || got[0].Destination != originalDestination {
+		t.Fatalf("reopened rule after failed save = %#v", got)
+	}
+}
+
 func TestOpenRejectsIncompleteOrUnknownIndex(t *testing.T) {
 	validScript := `function transform(body) { return body; }`
 	for name, index := range map[string]string{
@@ -292,13 +356,19 @@ func TestSend(t *testing.T) {
 	if _, err := exec.LookPath("bun"); err != nil {
 		t.Skip("bun is not installed")
 	}
-	var received struct {
+	received := make(chan struct {
 		Delivery string
 		Body     []byte
-	}
+	}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		received.Delivery = r.Header.Get("X-Torrap-Delivery")
-		received.Body, _ = io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		received <- struct {
+			Delivery string
+			Body     []byte
+		}{Delivery: r.Header.Get("X-Torrap-Delivery"), Body: body}
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
@@ -309,7 +379,83 @@ func TestSend(t *testing.T) {
 	r := rule("send")
 	r.Destination = server.URL
 	status, err := e.Send(context.Background(), r, []byte(`{"id":"a"}`))
-	if err != nil || status != http.StatusAccepted || !IsOwnDelivery(received.Delivery) || string(received.Body) != `{"id":"a","changed":true}` {
-		t.Fatalf("status %d err %v received %#v", status, err, received)
+	if err != nil || status != http.StatusAccepted {
+		t.Fatalf("Send status %d err %v", status, err)
+	}
+	var got struct {
+		Delivery string
+		Body     []byte
+	}
+	select {
+	case got = <-received:
+	default:
+		t.Fatal("webhook handler did not receive successful delivery")
+	}
+	if !IsOwnDelivery(got.Delivery) || string(got.Body) != `{"id":"a","changed":true}` {
+		t.Fatalf("status %d err %v received %#v", status, err, got)
+	}
+}
+
+func TestSendSkipsWebhookWhenTransformFails(t *testing.T) {
+	if _, err := exec.LookPath("bun"); err != nil {
+		t.Skip("bun is not installed")
+	}
+	received := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- struct{}{}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	e, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	r := rule("broken")
+	r.Destination = server.URL
+	r.Script = `function transform(body) { throw new Error("broken"); }`
+	status, err := e.Send(context.Background(), r, []byte(`{"id":"a"}`))
+	if status != 0 || err == nil || err.Error() != "transform failed" {
+		t.Fatalf("Send status %d err %v", status, err)
+	}
+	select {
+	case <-received:
+		t.Fatal("webhook received a failed transform")
+	default:
+	}
+}
+
+func TestSendReturnsRedirectWithoutFollowingIt(t *testing.T) {
+	if _, err := exec.LookPath("bun"); err != nil {
+		t.Skip("bun is not installed")
+	}
+	redirected := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/destination", http.StatusTemporaryRedirect)
+		case "/destination":
+			redirected <- struct{}{}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	e, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	r := rule("redirect")
+	r.Destination = server.URL + "/start"
+	status, err := e.Send(context.Background(), r, []byte(`{"id":"a"}`))
+	if err != nil || status != http.StatusTemporaryRedirect {
+		t.Fatalf("Send status %d err %v", status, err)
+	}
+	select {
+	case <-redirected:
+		t.Fatal("Send followed the redirect")
+	default:
 	}
 }
