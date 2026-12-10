@@ -64,6 +64,60 @@ func envBool(key string) (bool, error) {
 	return b, nil
 }
 
+// envStrictBool reads a transform capability setting. It distinguishes an
+// absent variable from an explicitly empty one, because an empty setting can
+// otherwise quietly change the security posture of a deployment.
+func envStrictBool(key string, def bool) (bool, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return def, nil
+	}
+	switch v {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s: want true or false", key)
+	}
+}
+
+type transformSettings struct {
+	enabled  bool
+	editable bool
+	dir      string
+	hosted   bool
+}
+
+func loadTransformSettings() (transformSettings, error) {
+	hostedDir, hosted := os.LookupEnv("TORRAP_HOSTED_DIR")
+	enabled, err := envStrictBool("TORRAP_TRANSFORMS_ENABLED", !hosted)
+	if err != nil {
+		return transformSettings{}, err
+	}
+	editable, err := envStrictBool("TORRAP_TRANSFORMS_EDITABLE", !hosted)
+	if err != nil {
+		return transformSettings{}, err
+	}
+	if hosted {
+		if hostedDir == "" {
+			return transformSettings{}, fmt.Errorf("TORRAP_HOSTED_DIR: must not be empty")
+		}
+		if _, explicitlySet := os.LookupEnv("TORRAP_TRANSFORMS_EDITABLE"); explicitlySet && editable {
+			return transformSettings{}, fmt.Errorf("TORRAP_TRANSFORMS_EDITABLE: cannot be true in hosted mode")
+		}
+		return transformSettings{enabled: enabled, dir: hostedDir, hosted: true}, nil
+	}
+	if !enabled {
+		editable = false
+	}
+	return transformSettings{
+		enabled:  enabled,
+		editable: editable,
+		dir:      envOr("TORRAP_TRANSFORMS_DIR", "./transforms"),
+	}, nil
+}
+
 // envInt reads an integer variable; unset or empty means def.
 func envInt(key string, def int) (int, error) {
 	v := os.Getenv(key)
@@ -116,6 +170,10 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	transformConfig, err := loadTransformSettings()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("torrap", flag.ContinueOnError)
 	var (
 		addr      = fs.String("addr", envOr("TORRAP_ADDR", ":8080"), "listen address [TORRAP_ADDR]")
@@ -159,15 +217,43 @@ func run(args []string) error {
 	}
 	logger := slog.New(handler)
 
-	t, err := newTorrap(torrap.Options{
-		UIPrefix:     *uiPrefix,
-		DisableUI:    *noUI,
-		MaxBodyBytes: size,
-		History:      *history,
-		Logger:       logger,
-	})
-	if err != nil {
-		return fmt.Errorf("-ui-prefix: %v", err)
+	var transforms *torrap.Transforms
+	if transformConfig.enabled && !transformConfig.hosted {
+		transforms, err = torrap.OpenTransforms(transformConfig.dir, transformConfig.editable)
+		if err != nil {
+			return fmt.Errorf("open transforms: %w", err)
+		}
+		defer transforms.Close()
+	}
+
+	var serverHandler http.Handler
+	var t *torrap.Torrap
+	var hosted *torrap.HostedTransforms
+	if transformConfig.hosted {
+		hosted, err = torrap.OpenHostedTransformsWithOptions(transformConfig.dir, transformConfig.enabled, torrap.HostedOptions{
+			DisableUI:    *noUI,
+			MaxBodyBytes: size,
+			History:      *history,
+			Logger:       logger,
+		})
+		if err != nil {
+			return fmt.Errorf("open hosted transforms: %w", err)
+		}
+		defer hosted.Close()
+		serverHandler = hosted
+	} else {
+		t, err = newTorrap(torrap.Options{
+			UIPrefix:     *uiPrefix,
+			DisableUI:    *noUI,
+			MaxBodyBytes: size,
+			History:      *history,
+			Logger:       logger,
+			Transforms:   transforms,
+		})
+		if err != nil {
+			return fmt.Errorf("-ui-prefix: %v", err)
+		}
+		serverHandler = t
 	}
 
 	ln, err := net.Listen("tcp", *addr)
@@ -181,7 +267,7 @@ func run(args []string) error {
 		// Request contexts end when a signal arrives, so long-lived SSE
 		// streams and delayed echoes finish promptly during shutdown.
 		BaseContext:                  func(net.Listener) context.Context { return ctx },
-		Handler:                      t,
+		Handler:                      serverHandler,
 		DisableGeneralOptionsHandler: true,
 		ReadHeaderTimeout:            10 * time.Second,
 		ReadTimeout:                  60 * time.Second,
@@ -196,10 +282,22 @@ func run(args []string) error {
 	go func() { errc <- srv.Serve(ln) }()
 
 	fmt.Fprintf(os.Stderr, "torrap %s listening on %s\n", buildVersion(), ln.Addr())
-	if !*noUI {
+	if transformConfig.hosted {
+		for _, endpoint := range hosted.URLs() {
+			fmt.Fprintf(os.Stderr, "  Capture: http://%s%s\n", displayAddr(ln.Addr()), endpoint.CapturePath)
+			if !*noUI {
+				fmt.Fprintf(os.Stderr, "  Manage:  http://%s%s\n", displayAddr(ln.Addr()), endpoint.ManagementPath)
+			}
+		}
+	} else if !*noUI {
 		fmt.Fprintf(os.Stderr, "  UI:   http://%s%s/\n", displayAddr(ln.Addr()), t.UIPrefix())
+		if transforms != nil {
+			fmt.Fprintf(os.Stderr, "  Manage: http://%s%s/#manage=%s\n", displayAddr(ln.Addr()), t.UIPrefix(), transforms.ManagementToken())
+		}
 	}
-	fmt.Fprintf(os.Stderr, "  Echo: curl http://%s/hello?x=1\n", displayAddr(ln.Addr()))
+	if !transformConfig.hosted {
+		fmt.Fprintf(os.Stderr, "  Echo: curl http://%s/hello?x=1\n", displayAddr(ln.Addr()))
+	}
 
 	select {
 	case err := <-errc:

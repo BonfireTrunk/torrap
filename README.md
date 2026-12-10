@@ -8,7 +8,7 @@ proxies and load balancers.
 - Any method, any path; the response is a pretty JSON description of the request.
 - Live UI with filtering, headers/query/body/raw views, "copy as curl" and replay.
 - Control the response: status code, delay, or raw body echo.
-- Single static binary, standard library only, embeddable as an `http.Handler`.
+- Single static Go binary, embeddable as an `http.Handler`. Optional JSON transforms run with Bun.
 
 ## Install
 
@@ -28,10 +28,10 @@ curl -X POST localhost:8080/hello -d '{"hi":1}' -H 'content-type: application/js
 
 ```sh
 docker build -t torrap .
-docker run --rm -p 8080:8080 torrap
+docker run --rm -p 127.0.0.1:8080:8080 -v torrap-rules:/transforms torrap
 ```
 
-The image is `FROM scratch`, runs as UID 65532 and exposes port 8080. Tagged
+The image includes Bun, runs as UID 65532 and exposes port 8080. The volume keeps transform definitions across container replacements. Tagged
 releases are also published to `ghcr.io/bonfiretrunk/torrap`.
 
 ## Flags
@@ -52,6 +52,115 @@ even when a flag sets the same option.
 | `-version`      |                    |             | Print the version and exit |
 
 The server shuts down gracefully on SIGINT/SIGTERM.
+
+## JSON transforms
+
+In the local UI, open **Transforms**, create a rule, and give it a method, path,
+destination URL, and JavaScript function. For example, a rule for `POST /orders`
+can turn `{"order":{"id":"A17"}}` into `{"event":"order.created","orderId":"A17"}`:
+
+```js
+function transform(body) {
+  return { event: "order.created", orderId: body.order.id };
+}
+```
+
+Preview with a captured request or paste a JSON value. Save the rule and use
+**Send once** to test the destination, then activate the rule for incoming
+requests. Torrap sends the resulting JSON in a new HTTP POST. It keeps the
+original capture and responds to the sender independently of webhook delivery.
+The first active rule matching the method and escaped URL path wins. Use
+`*` for all methods and anchors such as `^/orders/[^/]+$` for a whole-path
+regular expression. The query string does not participate in matching.
+
+The runtime is the `bun` executable on PATH (included in the Docker image).
+Treat scripts as programs you trust with the permissions of the Torrap process.
+Preview executes the script. Only Send once and automatic delivery ask Torrap to
+POST its return value. A script's own network and filesystem calls run in preview
+too. Bun is optional for capturing requests.
+
+| Startup variable | Local default | Effect |
+| --- | --- | --- |
+| `TORRAP_TRANSFORMS_ENABLED` | `true` | Run matching rules and expose the transform UI/API. Set to `false` to disable both. |
+| `TORRAP_TRANSFORMS_EDITABLE` | `true` | Allow creating, changing and deleting definitions. With `false`, users can inspect, preview, activate and deactivate saved rules. |
+| `TORRAP_TRANSFORMS_DIR` | `./transforms` (Docker: `/transforms`) | Directory for this local workspace. |
+
+The boolean settings accept only literal `true` or `false`. Management works
+directly on localhost. For a container port mapping, open the private management
+link printed at startup. Treat that link and the startup log as credentials.
+Publish the Docker port on host loopback for local use. For a shared deployment
+use the hosted mode below. A reverse proxy forwarding external requests as
+localhost is outside the local editor's trust boundary.
+
+**Editing on disk.** A directory can be prepared in an editor or versioned with
+Git. For example, save the function above in `orders.js` alongside this
+`index.json`. Restart Torrap after external file edits. Use one running writer
+per directory. Removing a rule preserves the JavaScript file on disk. A save
+that changes both code and routing together can create a versioned sibling
+file so the new rule takes effect in one index update.
+
+```json
+{
+  "rules": [
+    {
+      "id": "order-created",
+      "method": "POST",
+      "path": "/orders",
+      "regex": false,
+      "script": "orders.js",
+      "destination": "http://127.0.0.1:9000/events",
+      "active": false
+    }
+  ]
+}
+```
+
+Delivery uses only complete JSON captures with a JSON content type. The results
+view records the capture ID and downstream status or skip/failure reason for
+the last 100 automatic attempts. Busy workers skip new deliveries. Delivery
+history is in memory and Torrap does not automatically retry. Inside Docker,
+a destination on loopback refers to the Torrap container.
+
+### Hosted endpoints with predefined transforms
+
+Set `TORRAP_HOSTED_DIR` to an operator-owned directory. Hosted transforms
+default to off. Set `TORRAP_TRANSFORMS_ENABLED=true` explicitly to make
+presets available. Hosted users can inspect and select presets for their
+own endpoint. Script authoring and destination changes are restricted to
+the operator's files. Users can read preset source, so keep credentials out
+of scripts. The hosted capture and view paths are fixed. `-ui-prefix` applies
+to standalone mode. `-no-ui` disables hosted management.
+
+Create a `presets/` directory containing the `index.json` and JavaScript above.
+Use a destination reachable from the hosted server. In the parent directory,
+create `hosted.json` with a distinct capture ID and private management secret
+for each endpoint. Generate each secret independently (for example,
+`openssl rand -hex 24`), substitute it below, and restrict the file to the
+operator.
+
+```json
+{
+  "endpoints": [
+    {
+      "id": "orders-dev",
+      "management_key": "<insert-generated-key>",
+      "preset_dir": "presets"
+    }
+  ]
+}
+```
+
+```sh
+TORRAP_HOSTED_DIR=./hosted TORRAP_TRANSFORMS_ENABLED=true torrap
+```
+
+Send webhooks to `/b/orders-dev/orders` and open the corresponding
+`/v/<management_key>/` to inspect captures and choose presets. Supply
+the capture URL to webhook senders. The view URL grants control of that
+endpoint. Use HTTPS and configure proxy access logs to omit private view
+paths. Torrap seeds each endpoint's rules from the preset directory on
+first use. Selections persist independently across restarts. Update existing
+endpoint definitions in their own directories and restart to apply changes.
 
 ## Echo control knobs
 

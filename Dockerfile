@@ -25,10 +25,19 @@ COPY linux_${TARGETARCH}/torrap /out/torrap
 
 FROM ${BINARY} AS binary
 
-FROM scratch
+FROM --platform=$BUILDPLATFORM busybox:1.37.0 AS transforms-dir
+RUN mkdir /transforms
+
+# Bun is the transform runtime. The image tag is kept on the release line so
+# the JavaScript runtime is reproducible across the supported Linux platforms.
+FROM oven/bun:1.4.5-slim
 LABEL org.opencontainers.image.source="https://github.com/BonfireTrunk/torrap" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 COPY --from=binary /out/torrap /torrap
+COPY --from=transforms-dir --chown=65532:65532 /transforms /transforms
+ENV TORRAP_TRANSFORMS_DIR=/transforms
+VOLUME ["/transforms"]
 EXPOSE 8080
+WORKDIR /
 USER 65532:65532
 ENTRYPOINT ["/torrap"]

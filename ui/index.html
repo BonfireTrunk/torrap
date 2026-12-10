@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <meta name="torrap-depth" content="1">
+<meta name="torrap-transforms" content="off">
 <title>torrap</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%2310b981'/%3E%3Cpath d='M9 22c0-7 4-12 10-12 3 0 4 2 4 4l3 2-3 1c0 6-4 9-9 9-3 0-5-2-5-4z' fill='%23fff'/%3E%3Ccircle cx='19' cy='14' r='1.6' fill='%23064e3b'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="assets/app.css">
@@ -26,6 +27,7 @@
   <input id="filter" class="filter" type="search" placeholder="Filter method, path, headers, body   ( / )" aria-label="Filter requests" autocomplete="off" spellcheck="false">
   <button type="button" id="pause" class="btn" aria-pressed="false" title="Pause live updates">Pause</button>
   <button type="button" id="clear" class="btn danger" title="Clear all requests">Clear</button>
+  <button type="button" id="transforms" class="btn" hidden>Transforms</button>
   <button type="button" id="theme" class="btn icon" aria-label="Toggle light/dark theme" title="Toggle theme">&#9680;</button>
   <button type="button" id="help" class="btn icon" aria-label="Keyboard shortcuts" title="Shortcuts ( ? )">?</button>
 </header>
@@ -84,6 +86,44 @@
     <dt><kbd>?</kbd></dt><dd>This help</dd>
   </dl>
   <form method="dialog"><button class="btn">Close</button></form>
+</dialog>
+<dialog id="transformsDlg" class="dlg transforms-dlg" aria-labelledby="transformsTitle">
+  <div class="dlg-head">
+    <div><h3 id="transformsTitle">Transforms</h3><p id="transformsMode" class="dlg-intro"></p></div>
+    <form method="dialog"><button class="btn icon" aria-label="Close transforms">&times;</button></form>
+  </div>
+  <div class="transform-layout">
+    <section class="transform-rules" aria-label="Transform rules">
+      <div class="tbar"><button type="button" id="newTransform" class="btn" hidden>New transform</button><button type="button" id="refreshTransforms" class="btn">Refresh</button></div>
+      <div id="transformList" class="transform-list" role="listbox" aria-label="Transform rules"></div>
+    </section>
+    <section class="transform-editor" aria-label="Selected transform">
+      <p id="noTransform" class="r-time">Select a transform to inspect it.</p>
+      <form id="transformForm" hidden>
+        <div class="form-grid">
+          <label>Rule ID<input id="transformID" name="id" autocomplete="off" spellcheck="false" required></label>
+          <label>Method<input id="transformMethod" name="method" value="POST" autocomplete="off" spellcheck="false" required></label>
+          <label class="wide">Path<input id="transformPath" name="path" value="/" autocomplete="off" spellcheck="false" required></label>
+          <label class="check"><input id="transformRegex" name="regex" type="checkbox"> Match path as regular expression</label>
+          <label class="check"><input id="transformActive" name="active" type="checkbox"> Apply automatically to matching requests</label>
+          <label id="transformDestinationRow" class="wide">Destination webhook<input id="transformDestination" name="destination" type="url" placeholder="http://localhost:3000/webhook" autocomplete="off" spellcheck="false"></label>
+        </div>
+        <label class="script-label">JavaScript <textarea id="transformScript" name="script" rows="13" spellcheck="false" required></textarea></label>
+        <p id="transformHint" class="transform-note">Trusted local scripts run with Bun. Define <code>function transform(body)</code> and return a JSON value.</p>
+        <div class="form-actions" id="transformActions"></div>
+      </form>
+      <section id="transformPreview" hidden aria-labelledby="previewTitle">
+        <h4 id="previewTitle">Preview</h4>
+        <label>JSON input <textarea id="transformInput" rows="6" spellcheck="false" placeholder="Uses the selected captured JSON when left empty"></textarea></label>
+        <div class="form-actions"><button type="button" id="previewTransform" class="btn">Preview</button><button type="button" id="sendTransform" class="btn">Send once</button></div>
+        <pre id="transformOutput" class="body" hidden></pre>
+      </section>
+      <section id="transformResults" aria-labelledby="resultsTitle">
+        <h4 id="resultsTitle">Recent deliveries</h4>
+        <div id="transformResultList" class="delivery-list"><p class="r-time">No deliveries yet.</p></div>
+      </section>
+    </section>
+  </div>
 </dialog>
 </body>
 </html>

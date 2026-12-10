@@ -189,6 +189,14 @@ func (t *Torrap) serveUI(w http.ResponseWriter, r *http.Request, relPath string,
 			return
 		}
 		serveAsset(w, r, "text/javascript; charset=utf-8", assets.appJS)
+	case relPath == "/api/transforms" || strings.HasPrefix(relPath, "/api/transforms/"):
+		if t.transforms == nil || t.transforms.mode(r) == "off" {
+			http.NotFound(w, r)
+			return
+		}
+		if allowAPI(assets.cop, w, r) {
+			t.transforms.serve(w, r, strings.TrimPrefix(relPath, "/api/transforms"))
+		}
 	case relPath == "/api/requests":
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
@@ -295,7 +303,11 @@ func redirectRelative(w http.ResponseWriter, r *http.Request, target string) {
 
 func (t *Torrap) serveIndex(w http.ResponseWriter, r *http.Request, assets *uiAssets, depth int) {
 	w.Header().Set("Content-Security-Policy", uiCSP)
-	if depth == 1 && t.sendURL == "" {
+	mode := "off"
+	if t.transforms != nil {
+		mode = t.transforms.mode(r)
+	}
+	if depth == 1 && t.sendURL == "" && mode == "off" {
 		serveAsset(w, r, "text/html; charset=utf-8", assets.index)
 		return
 	}
@@ -310,6 +322,9 @@ func (t *Torrap) serveIndex(w http.ResponseWriter, r *http.Request, assets *uiAs
 		buf = append(buf, `">`...)
 	}
 	buf = append(buf, assets.indexTail...)
+	if mode != "off" {
+		buf = bytes.Replace(buf, []byte(`name="torrap-transforms" content="off"`), []byte(`name="torrap-transforms" content="`+mode+`"`), 1)
+	}
 	serveAsset(w, r, "text/html; charset=utf-8", buf)
 }
 

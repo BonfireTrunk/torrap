@@ -13,10 +13,22 @@ const state = {
   filter: '', paused: false, queue: [], sort: {}, gen: 0,
   clearSeq: 0, loadSeq: 0, inflight: null, rawBody: false, replaying: false
 };
+const transforms = { rules: [], selected: null, draft: null, results: [], loading: false };
+let manageToken = '';
+const manageKey = `torrap-manage:${location.pathname}`;
+if (location.hash.startsWith('#manage=')) {
+  manageToken = location.hash.slice('#manage='.length);
+  try { sessionStorage.setItem(manageKey, manageToken); } catch { /* storage unavailable */ }
+  history.replaceState(null, '', `${location.pathname}${location.search}`);
+} else {
+  try { manageToken = sessionStorage.getItem(manageKey) || ''; } catch { /* storage unavailable */ }
+}
 let initialHash = location.hash.slice(1);
 // Number of path segments in the UI prefix (set by the server), used to find the echo server's mount point
 // unless overridden by a dedicated capture URL in <meta name="torrap-send">.
 const DEPTH = Math.max(1, parseInt(document.querySelector('meta[name="torrap-depth"]')?.content, 10) || 1);
+let transformMode = document.querySelector('meta[name="torrap-transforms"]')?.content || 'off';
+const TRANSFORM_SCRIPT = 'function transform(body) {\n  return body;\n}\n';
 const SEND_BASE = (() => {
   const raw = document.querySelector('meta[name="torrap-send"]')?.content?.trim();
   if (!raw) return null;
@@ -729,6 +741,190 @@ function setPaused(p) {
   setConn(es && es.readyState === 1 ? (p ? '' : 'on') : 'off', p ? 'paused' : (es && es.readyState === 1 ? 'live' : 'connecting'));
 }
 
+// ---------- transforms ----------
+function transformEnabled() { return transformMode === 'edit' || transformMode === 'select'; }
+function editTransforms() { return transformMode === 'edit'; }
+function selectedTransform() { return transforms.draft || transforms.rules.find((rule) => rule.id === transforms.selected); }
+function transformBody() {
+  const text = $('transformInput').value.trim();
+  if (text) {
+    try { return JSON.parse(text); }
+    catch { throw new Error('Preview input must be valid JSON'); }
+  }
+  const request = cur();
+  if (!request || !('json' in request)) throw new Error('Select a captured JSON request or paste JSON input');
+  return request.json;
+}
+async function transformAPI(path, init = {}) {
+  const headers = new Headers(init.headers || {});
+  if (manageToken) headers.set('X-Torrap-Manage', manageToken);
+  if (init.body != null) headers.set('Content-Type', 'application/json');
+  const response = await fetch(`api/transforms${path}`, { ...init, headers, cache: 'no-store', redirect: 'error' });
+  let payload = null;
+  try { payload = await response.json(); } catch { /* an empty successful response is allowed */ }
+  if (!response.ok) throw new Error(payload?.error || `${response.status} ${response.statusText}`);
+  return payload;
+}
+function ruleFromForm() {
+  return {
+    id: $('transformID').value.trim(),
+    method: $('transformMethod').value.trim().toUpperCase(),
+    path: $('transformPath').value.trim(),
+    regex: $('transformRegex').checked,
+    active: $('transformActive').checked,
+    destination: $('transformDestination').value.trim(),
+    script: $('transformScript').value
+  };
+}
+function setTransformForm(rule) {
+  $('noTransform').hidden = !!rule;
+  $('transformForm').hidden = !rule;
+  $('transformPreview').hidden = !rule;
+  if (!rule) return;
+  $('transformID').value = rule.id || '';
+  $('transformMethod').value = rule.method || 'POST';
+  $('transformPath').value = rule.path || '/';
+  $('transformRegex').checked = !!rule.regex;
+  $('transformActive').checked = !!rule.active;
+  $('transformDestination').value = rule.destination || '';
+  $('transformDestinationRow').hidden = !editTransforms() && !rule.destination;
+  $('transformScript').value = rule.script || TRANSFORM_SCRIPT;
+  $('transformHint').textContent = editTransforms()
+    ? 'Trusted local scripts run with Bun. Define function transform(body) and return a JSON value.'
+    : 'This operator-defined transform runs with Bun. You can inspect and apply it.';
+  for (const control of $('transformForm').querySelectorAll('input, textarea')) control.disabled = !editTransforms();
+  if (editTransforms() && !transforms.draft) $('transformID').disabled = true;
+  $('newTransform').hidden = !editTransforms();
+  if (editTransforms()) {
+    const actions = $('transformActions');
+    actions.replaceChildren(h('button', { type: 'submit', class: 'btn' }, 'Save'));
+    if (!transforms.draft) actions.append(h('button', { type: 'button', class: 'btn danger', onclick: deleteTransform }, 'Delete'));
+    $('sendTransform').hidden = !!transforms.draft;
+  } else {
+    $('transformActions').replaceChildren(h('button', {
+      type: 'button', class: 'btn', 'aria-pressed': String(!!rule.active), onclick: () => selectTransformRule(rule)
+    }, rule.active ? 'Applied' : 'Apply to matching requests'));
+    $('sendTransform').hidden = true;
+  }
+}
+function renderTransformRules() {
+  const list = $('transformList');
+  $('newTransform').hidden = !editTransforms();
+  list.replaceChildren(...transforms.rules.map((rule) => h('button', {
+    type: 'button', class: 'transform-rule', role: 'option', 'aria-selected': String(rule.id === transforms.selected),
+    onclick: () => { transforms.draft = null; transforms.selected = rule.id; $('transformOutput').hidden = true; renderTransformRules(); }
+  },
+    h('span', { class: 'transform-rule-name' }, rule.id),
+    h('span', { class: 'transform-rule-status' }, rule.active ? 'applied' : ''),
+    h('span', { class: 'transform-rule-path' }, `${rule.method || '*'} ${rule.regex ? 'regex ' : ''}${rule.path || '/'}`)
+  )));
+  setTransformForm(selectedTransform());
+}
+function renderTransformResults() {
+  const list = $('transformResultList');
+  if (!transforms.results.length) { list.replaceChildren(h('p', { class: 'r-time' }, 'No deliveries yet.')); return; }
+  list.replaceChildren(...transforms.results.map((result) => {
+    const label = [result.status ? `HTTP ${result.status}` : '', result.error].filter(Boolean).join(' · ');
+    const rule = typeof result.rule === 'string' ? result.rule : (result.rule?.id || 'transform');
+    return h('div', { class: `delivery ${result.error ? 'delivery-err' : 'delivery-ok'}` }, `${rule} · ${label}`, result.id ? ` · request ${result.id}` : '');
+  }));
+}
+async function loadTransforms() {
+  if (!transformEnabled() || transforms.loading) return;
+  transforms.loading = true;
+  $('refreshTransforms').disabled = true;
+  try {
+    const [rules, results] = await Promise.all([transformAPI(''), transformAPI('/results')]);
+    transforms.rules = Array.isArray(rules) ? rules : (rules?.rules || []);
+    transforms.results = Array.isArray(results) ? results : (results?.results || []);
+    transforms.draft = null;
+    if (!selectedTransform()) transforms.selected = transforms.rules[0]?.id || null;
+    renderTransformRules(); renderTransformResults();
+  } catch (error) { toast(`Transforms unavailable: ${error.message}`, true); }
+  finally { transforms.loading = false; $('refreshTransforms').disabled = false; }
+}
+function freshTransform() {
+  const used = new Set(transforms.rules.map((rule) => rule.id));
+  let number = transforms.rules.length + 1;
+  while (used.has(`transform-${number}`)) number++;
+  const rule = { id: `transform-${number}`, method: 'POST', path: '/', regex: false, active: false, destination: '', script: TRANSFORM_SCRIPT };
+  transforms.draft = rule; transforms.selected = null;
+  renderTransformRules();
+}
+async function saveTransform(event) {
+  event.preventDefault();
+  const rule = ruleFromForm();
+  if (transforms.draft && transforms.rules.some((saved) => saved.id === rule.id)) { toast('A transform already uses this ID', true); return; }
+  if (!rule.id || !rule.method || !rule.path || !rule.script) { toast('Rule ID, method, path, and script are required', true); return; }
+  try {
+    await transformAPI('', { method: transforms.draft ? 'POST' : 'PUT', body: JSON.stringify(rule) });
+    transforms.selected = rule.id;
+    toast('Transform saved');
+    await loadTransforms();
+  } catch (error) { toast(`Save failed: ${error.message}`, true); }
+}
+async function deleteTransform() {
+  const rule = selectedTransform();
+  if (!rule) return;
+  if (transforms.draft) { toast('Save the new transform before deleting it', true); return; }
+  try {
+    await transformAPI(`/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
+    transforms.selected = null;
+    toast('Transform deleted');
+    await loadTransforms();
+  } catch (error) { toast(`Delete failed: ${error.message}`, true); }
+}
+async function selectTransformRule(rule) {
+  try {
+    await transformAPI(`/${encodeURIComponent(rule.id)}/select`, { method: 'POST', body: JSON.stringify({ active: !rule.active }) });
+    toast(rule.active ? 'Transform removed' : 'Transform applied');
+    await loadTransforms();
+  } catch (error) { toast(`Selection failed: ${error.message}`, true); }
+}
+async function previewTransform(send) {
+  const rule = selectedTransform();
+  if (!rule) return;
+  if (send && (transforms.draft || Object.entries(ruleFromForm()).some(([key, value]) => rule[key] !== value))) {
+    toast('Save your changes before sending this transform', true); return;
+  }
+  let body;
+  try { body = transformBody(); }
+  catch (error) { toast(error.message, true); return; }
+  const output = $('transformOutput');
+  try {
+    const endpoint = send ? `/${encodeURIComponent(rule.id)}/send` : '/preview';
+    const payload = send ? { body } : (editTransforms() ? { rule: ruleFromForm(), body } : { rule: { id: rule.id }, body });
+    const result = await transformAPI(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+    if (send) {
+      const status = Number(result?.status || 0);
+      toast(status >= 200 && status < 300 ? `Sent: HTTP ${status}` : `Delivery failed${status ? `: HTTP ${status}` : ''}`, !(status >= 200 && status < 300));
+      await loadTransforms();
+      return;
+    }
+    output.textContent = JSON.stringify(result, null, 2);
+    output.hidden = false;
+  } catch (error) { toast(`${send ? 'Send' : 'Preview'} failed: ${error.message}`, true); }
+}
+async function discoverTransformMode() {
+  if (!manageToken) return;
+  try {
+    const response = await fetch('api/transforms/mode', {
+      headers: { 'X-Torrap-Manage': manageToken }, cache: 'no-store', redirect: 'error'
+    });
+    if (!response.ok) return;
+    const result = await response.json();
+    if (result?.mode === 'edit' || result?.mode === 'select') transformMode = result.mode;
+  } catch { /* the normal UI works without transform management */ }
+}
+async function openTransforms() {
+  const dialog = $('transformsDlg');
+  if (!dialog.open) dialog.showModal();
+  $('transformsMode').textContent = editTransforms()
+    ? 'Create and update trusted local Bun transforms.'
+    : 'Inspect predefined transforms and choose which paths use them.';
+  await loadTransforms();
+}
+
 // ---------- theme ----------
 function applyTheme(t) { if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
 function toggleTheme() {
@@ -859,6 +1055,12 @@ $('clear').addEventListener('click', async () => {
 });
 $('theme').addEventListener('click', toggleTheme);
 $('help').addEventListener('click', () => $('helpDlg').showModal());
+$('transforms').addEventListener('click', openTransforms);
+$('refreshTransforms').addEventListener('click', loadTransforms);
+$('newTransform').addEventListener('click', freshTransform);
+$('transformForm').addEventListener('submit', saveTransform);
+$('previewTransform').addEventListener('click', () => previewTransform(false));
+$('sendTransform').addEventListener('click', () => previewTransform(true));
 $('aCurl').addEventListener('click', () => cur() && copy(curlOf(cur()), 'curl copied'));
 $('aJson').addEventListener('click', () => cur() && copy(recordJSON(cur()), 'JSON copied'));
 $('aReplay').addEventListener('click', replay);
@@ -888,7 +1090,7 @@ function move(d) {
   select(rows[Math.min(rows.length - 1, Math.max(0, i + d))].dataset.id);
 }
 document.addEventListener('keydown', (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || $('transformsDlg').open) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable;
   if (e.key === 'Escape') {
     if (typing || state.filter) { $('filter').value = ''; $('filter').blur(); onFilterChange(); }
@@ -930,4 +1132,5 @@ document.addEventListener('visibilitychange', syncTimeTimer);
 syncTimeTimer();
 
 updateEmpty();
+discoverTransformMode().finally(() => { $('transforms').hidden = !transformEnabled(); });
 connect();

@@ -6,6 +6,9 @@ release without it.
 
 ## [Unreleased]
 
+- Added Bun-powered JSON transforms, webhook forwarding, a local rule editor,
+  and isolated hosted endpoints with selectable operator-defined presets.
+
 - First release: the `torrap` request-echo server with its live web UI, as
   binaries for Linux, macOS and Windows and as the image
   `ghcr.io/bonfiretrunk/torrap`.

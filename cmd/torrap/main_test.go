@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"testing"
 )
 
@@ -39,6 +40,111 @@ func TestEnvBool(t *testing.T) {
 		if (err != nil) != tt.wantErr || got != tt.want {
 			t.Errorf("envBool(%q)=%v,%v want %v err=%v", tt.val, got, err, tt.want, tt.wantErr)
 		}
+	}
+}
+
+func TestEnvStrictBool(t *testing.T) {
+	const key = "TORRAP_TEST_STRICT_BOOL"
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	got, err := envStrictBool(key, true)
+	if err != nil || !got {
+		t.Fatalf("unset envStrictBool()=%v,%v want true,nil", got, err)
+	}
+
+	tests := []struct {
+		val     string
+		want    bool
+		wantErr bool
+	}{
+		{"true", true, false},
+		{"false", false, false},
+		{"", false, true},
+		{"1", false, true},
+		{"TRUE", false, true},
+	}
+	for _, tt := range tests {
+		t.Setenv(key, tt.val)
+		got, err := envStrictBool(key, true)
+		if (err != nil) != tt.wantErr || got != tt.want {
+			t.Errorf("envStrictBool(%q)=%v,%v want %v err=%v", tt.val, got, err, tt.want, tt.wantErr)
+		}
+	}
+}
+
+func TestLoadTransformSettings(t *testing.T) {
+	t.Setenv("TORRAP_TRANSFORMS_ENABLED", "")
+	if _, err := loadTransformSettings(); err == nil {
+		t.Fatal("loadTransformSettings accepted an empty enabled setting")
+	}
+
+	t.Setenv("TORRAP_TRANSFORMS_ENABLED", "false")
+	t.Setenv("TORRAP_TRANSFORMS_EDITABLE", "true")
+	t.Setenv("TORRAP_HOSTED_DIR", "")
+	if _, err := loadTransformSettings(); err == nil {
+		t.Fatal("loadTransformSettings accepted an empty hosted directory")
+	}
+
+	t.Setenv("TORRAP_HOSTED_DIR", "/srv/torrap")
+	if _, err := loadTransformSettings(); err == nil {
+		t.Fatal("loadTransformSettings accepted editable hosted mode")
+	}
+
+	t.Setenv("TORRAP_TRANSFORMS_EDITABLE", "false")
+	got, err := loadTransformSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.hosted || got.editable || got.enabled || got.dir != "/srv/torrap" {
+		t.Fatalf("hosted settings=%+v", got)
+	}
+}
+
+func TestLoadTransformSettingsLocalDefaults(t *testing.T) {
+	for _, key := range []string{"TORRAP_TRANSFORMS_ENABLED", "TORRAP_TRANSFORMS_EDITABLE", "TORRAP_TRANSFORMS_DIR", "TORRAP_HOSTED_DIR"} {
+		value, set := os.LookupEnv(key)
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if set {
+				_ = os.Setenv(key, value)
+				return
+			}
+			_ = os.Unsetenv(key)
+		})
+	}
+	got, err := loadTransformSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.enabled || !got.editable || got.hosted || got.dir != "./transforms" {
+		t.Fatalf("default settings=%+v", got)
+	}
+}
+
+func TestLoadTransformSettingsHostedDefaults(t *testing.T) {
+	for _, key := range []string{"TORRAP_TRANSFORMS_ENABLED", "TORRAP_TRANSFORMS_EDITABLE"} {
+		value, set := os.LookupEnv(key)
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if set {
+				_ = os.Setenv(key, value)
+				return
+			}
+			_ = os.Unsetenv(key)
+		})
+	}
+	t.Setenv("TORRAP_HOSTED_DIR", "/srv/torrap")
+	got, err := loadTransformSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.hosted || got.enabled || got.editable || got.dir != "/srv/torrap" {
+		t.Fatalf("hosted defaults=%+v", got)
 	}
 }
 
