@@ -127,6 +127,9 @@ func (t *Torrap) echo(rw http.ResponseWriter, r *http.Request) {
 	armWrite := func() { _ = rc.SetWriteDeadline(time.Now().Add(echoWriteTimeout)) }
 	req, body := capture(r, t.max)
 	t.store.add(req, t.hub)
+	if t.transforms != nil {
+		t.transforms.dispatch(req, r.URL.EscapedPath(), body, r.Header.Get("X-Torrap-Delivery"))
+	}
 	defer func() {
 		t.log.LogAttrs(r.Context(), slog.LevelInfo, "request",
 			slog.String("method", r.Method),

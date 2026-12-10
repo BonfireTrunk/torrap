@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -64,6 +65,60 @@ func envBool(key string) (bool, error) {
 	return b, nil
 }
 
+// envStrictBool reads a transform capability setting. It distinguishes an
+// absent variable from an explicitly empty one, because an empty setting can
+// otherwise quietly change the security posture of a deployment.
+func envStrictBool(key string, def bool) (bool, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return def, nil
+	}
+	switch v {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s: want true or false", key)
+	}
+}
+
+type transformSettings struct {
+	enabled  bool
+	editable bool
+	dir      string
+	hosted   bool
+}
+
+func loadTransformSettings() (transformSettings, error) {
+	hostedDir, hosted := os.LookupEnv("TORRAP_HOSTED_DIR")
+	enabled, err := envStrictBool("TORRAP_TRANSFORMS_ENABLED", !hosted)
+	if err != nil {
+		return transformSettings{}, err
+	}
+	editable, err := envStrictBool("TORRAP_TRANSFORMS_EDITABLE", !hosted)
+	if err != nil {
+		return transformSettings{}, err
+	}
+	if hosted {
+		if hostedDir == "" {
+			return transformSettings{}, fmt.Errorf("TORRAP_HOSTED_DIR: must not be empty")
+		}
+		if _, explicitlySet := os.LookupEnv("TORRAP_TRANSFORMS_EDITABLE"); explicitlySet && editable {
+			return transformSettings{}, fmt.Errorf("TORRAP_TRANSFORMS_EDITABLE: cannot be true in hosted mode")
+		}
+		return transformSettings{enabled: enabled, dir: hostedDir, hosted: true}, nil
+	}
+	if !enabled {
+		editable = false
+	}
+	return transformSettings{
+		enabled:  enabled,
+		editable: editable,
+		dir:      envOr("TORRAP_TRANSFORMS_DIR", "./transforms"),
+	}, nil
+}
+
 // envInt reads an integer variable; unset or empty means def.
 func envInt(key string, def int) (int, error) {
 	v := os.Getenv(key)
@@ -116,16 +171,25 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	envShowManagementURL, err := envStrictBool("TORRAP_SHOW_MANAGEMENT_URL", false)
+	if err != nil {
+		return err
+	}
+	transformConfig, err := loadTransformSettings()
+	if err != nil {
+		return err
+	}
 	fs := flag.NewFlagSet("torrap", flag.ContinueOnError)
 	var (
-		addr      = fs.String("addr", envOr("TORRAP_ADDR", ":8080"), "listen address [TORRAP_ADDR]")
-		maxBody   = fs.String("max-body", envOr("TORRAP_MAX_BODY", "1MiB"), "max captured body size, e.g. 512KiB, 1MiB [TORRAP_MAX_BODY]")
-		history   = fs.Int("history", envHistory, "requests kept in memory; negative disables [TORRAP_HISTORY]")
-		uiPrefix  = fs.String("ui-prefix", envOr("TORRAP_UI_PREFIX", torrap.DefaultUIPrefix), "URL prefix for the UI and API [TORRAP_UI_PREFIX]")
-		noUI      = fs.Bool("no-ui", envNoUI, "disable the web UI and API [TORRAP_NO_UI]")
-		quiet     = fs.Bool("quiet", envQuiet, "do not log requests [TORRAP_QUIET]")
-		logFormat = fs.String("log-format", envOr("TORRAP_LOG_FORMAT", "text"), "log format: text or json [TORRAP_LOG_FORMAT]")
-		showVer   = fs.Bool("version", false, "print version and exit")
+		addr       = fs.String("addr", envOr("TORRAP_ADDR", ":8080"), "listen address [TORRAP_ADDR]")
+		maxBody    = fs.String("max-body", envOr("TORRAP_MAX_BODY", "1MiB"), "max captured body size, e.g. 512KiB, 1MiB [TORRAP_MAX_BODY]")
+		history    = fs.Int("history", envHistory, "requests kept in memory; negative disables [TORRAP_HISTORY]")
+		uiPrefix   = fs.String("ui-prefix", envOr("TORRAP_UI_PREFIX", torrap.DefaultUIPrefix), "URL prefix for the UI and API [TORRAP_UI_PREFIX]")
+		noUI       = fs.Bool("no-ui", envNoUI, "disable the web UI and API [TORRAP_NO_UI]")
+		quiet      = fs.Bool("quiet", envQuiet, "do not log requests [TORRAP_QUIET]")
+		logFormat  = fs.String("log-format", envOr("TORRAP_LOG_FORMAT", "text"), "log format: text or json [TORRAP_LOG_FORMAT]")
+		showManage = fs.Bool("show-management-url", envShowManagementURL, "print the local transform-management URL [TORRAP_SHOW_MANAGEMENT_URL]")
+		showVer    = fs.Bool("version", false, "print version and exit")
 	)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -135,6 +199,9 @@ func run(args []string) error {
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if transformConfig.hosted && *showManage {
+		return fmt.Errorf("-show-management-url is available only for local transforms")
 	}
 	if *showVer {
 		fmt.Println("torrap", buildVersion())
@@ -159,15 +226,43 @@ func run(args []string) error {
 	}
 	logger := slog.New(handler)
 
-	t, err := newTorrap(torrap.Options{
-		UIPrefix:     *uiPrefix,
-		DisableUI:    *noUI,
-		MaxBodyBytes: size,
-		History:      *history,
-		Logger:       logger,
-	})
-	if err != nil {
-		return fmt.Errorf("-ui-prefix: %v", err)
+	var transforms *torrap.Transforms
+	if transformConfig.enabled && !transformConfig.hosted {
+		transforms, err = torrap.OpenTransforms(transformConfig.dir, transformConfig.editable)
+		if err != nil {
+			return fmt.Errorf("open transforms: %w", err)
+		}
+		defer transforms.Close()
+	}
+
+	var serverHandler http.Handler
+	var t *torrap.Torrap
+	var hosted *torrap.HostedTransforms
+	if transformConfig.hosted {
+		hosted, err = torrap.OpenHostedTransformsWithOptions(transformConfig.dir, transformConfig.enabled, torrap.HostedOptions{
+			DisableUI:    *noUI,
+			MaxBodyBytes: size,
+			History:      *history,
+			Logger:       logger,
+		})
+		if err != nil {
+			return fmt.Errorf("open hosted transforms: %w", err)
+		}
+		defer hosted.Close()
+		serverHandler = hosted
+	} else {
+		t, err = newTorrap(torrap.Options{
+			UIPrefix:     *uiPrefix,
+			DisableUI:    *noUI,
+			MaxBodyBytes: size,
+			History:      *history,
+			Logger:       logger,
+			Transforms:   transforms,
+		})
+		if err != nil {
+			return fmt.Errorf("-ui-prefix: %v", err)
+		}
+		serverHandler = t
 	}
 
 	ln, err := net.Listen("tcp", *addr)
@@ -181,7 +276,7 @@ func run(args []string) error {
 		// Request contexts end when a signal arrives, so long-lived SSE
 		// streams and delayed echoes finish promptly during shutdown.
 		BaseContext:                  func(net.Listener) context.Context { return ctx },
-		Handler:                      t,
+		Handler:                      serverHandler,
 		DisableGeneralOptionsHandler: true,
 		ReadHeaderTimeout:            10 * time.Second,
 		ReadTimeout:                  60 * time.Second,
@@ -195,11 +290,21 @@ func run(args []string) error {
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 
-	fmt.Fprintf(os.Stderr, "torrap %s listening on %s\n", buildVersion(), ln.Addr())
-	if !*noUI {
-		fmt.Fprintf(os.Stderr, "  UI:   http://%s%s/\n", displayAddr(ln.Addr()), t.UIPrefix())
+	var capturePaths []string
+	if transformConfig.hosted {
+		for _, endpoint := range hosted.URLs() {
+			capturePaths = append(capturePaths, endpoint.CapturePath)
+		}
 	}
-	fmt.Fprintf(os.Stderr, "  Echo: curl http://%s/hello?x=1\n", displayAddr(ln.Addr()))
+	startupUIPrefix := ""
+	managementToken := ""
+	if t != nil {
+		startupUIPrefix = t.UIPrefix()
+	}
+	if transforms != nil {
+		managementToken = transforms.ManagementToken()
+	}
+	printStartup(os.Stderr, buildVersion(), displayAddr(ln.Addr()), transformConfig, *noUI, startupUIPrefix, managementToken, capturePaths, *showManage)
 
 	select {
 	case err := <-errc:
@@ -217,6 +322,23 @@ func run(args []string) error {
 		_ = srv.Close() // open SSE streams or slow requests: force close
 	}
 	return nil
+}
+
+func printStartup(out io.Writer, releaseVersion, address string, config transformSettings, noUI bool, uiPrefix, managementToken string, capturePaths []string, showManagementURL bool) {
+	fmt.Fprintf(out, "torrap %s listening on %s\n", releaseVersion, address)
+	if config.hosted {
+		for _, capturePath := range capturePaths {
+			fmt.Fprintf(out, "  Capture: http://%s%s\n", address, capturePath)
+		}
+		return
+	}
+	if !noUI {
+		fmt.Fprintf(out, "  UI:   http://%s%s/\n", address, uiPrefix)
+		if managementToken != "" && showManagementURL {
+			fmt.Fprintf(out, "  Manage: http://%s%s/#manage=%s\n", address, uiPrefix, managementToken)
+		}
+	}
+	fmt.Fprintf(out, "  Echo: curl http://%s/hello?x=1\n", address)
 }
 
 // newTorrap turns torrap.New's panic on an invalid UI prefix into an error.

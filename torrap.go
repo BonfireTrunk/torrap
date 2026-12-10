@@ -77,6 +77,8 @@ type Options struct {
 	History int
 	// Limits configures per-instance resource and response caps.
 	Limits Limits
+	// Transforms enables an explicitly configured transform workspace. A nil value disables transforms.
+	Transforms *Transforms
 	// Logger receives one line per echoed request. nil means slog.Default().
 	Logger *slog.Logger
 }
@@ -92,8 +94,9 @@ type Torrap struct {
 	ui             bool
 	disableRawHTML bool
 
-	store *store
-	hub   *hub
+	transforms *Transforms
+	store      *store
+	hub        *hub
 }
 
 // New returns a ready-to-use Torrap. It panics if opts.UIPrefix is invalid
@@ -133,6 +136,7 @@ func New(opts Options) *Torrap {
 	}
 	t := &Torrap{
 		prefix:         prefix,
+		transforms:     opts.Transforms,
 		sendURL:        opts.SendURL,
 		max:            maxBody,
 		maxDelay:       maxDelay,

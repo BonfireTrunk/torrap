@@ -13,3 +13,22 @@ concurrency:
 jobs:
   build:
     uses: BonfireTrunk/.github/.github/workflows/go-build.yml@96e2b0a666088c279b155515bad74cb5a1d84544
+
+  bun-transforms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Install the Bun runtime used by the release image
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/bun-runtime" bun@1.4.5
+          echo "$RUNNER_TEMP/bun-runtime/bin" >> "$GITHUB_PATH"
+      - name: Run race-enabled tests with the transform runtime
+        run: |
+          bun --version
+          go test -race -count=1 ./...

@@ -1,3 +1,15 @@
-.git
-.github
-dist
+# Build source images from the files the Go compiler embeds or imports. Keeping
+# this an allowlist prevents local transform scripts and hosted secrets from
+# being sent to BuildKit by the broad COPY below.
+*
+!go.mod
+!*.go
+!cmd
+!cmd/**
+!internal
+!internal/transforms
+!internal/transforms/**
+!ui
+!ui/**
+!linux_*
+!linux_*/torrap
